@@ -248,7 +248,7 @@ func runCluster(sub string, o *options, namespaces []string) error {
 	}
 	// The node-count delta is computed over the WHOLE cluster, before the
 	// display filters cut the finding list down.
-	rep.Nodes, rep.Commitment, rep.DrainBlockers = replayNodes(ctx, kc, inv, findings, namespaces)
+	rep.Nodes, rep.Commitment, rep.DrainBlockers = replayNodes(ctx, kc, inv, findings)
 	// After every cluster read, so a refusal anywhere above is in the report.
 	rep.Missing = signalGaps(src, kc)
 	rep.CoverageCounts = covCounts
@@ -352,21 +352,31 @@ func observeVMs(src metrics.Source, containers []discover.Container, namespaces 
 // replayNodes computes the node-count delta, what each node has promised, and
 // the disruption budgets that would refuse a drain. A node-count saving that
 // the cluster would refuse to perform is not a saving.
-func replayNodes(ctx context.Context, kc *discover.Client, inv discover.Inventory, findings []analyze.Finding,
-	namespaces []string) (delta packing.Result, commitment []packing.Commitment, blockers []string) {
+func replayNodes(ctx context.Context, kc *discover.Client, inv discover.Inventory, findings []analyze.Finding) (delta packing.Result, commitment []packing.Commitment, blockers []string) {
 	if inv.Partial {
 		delta.SelfCheck = inv.Reason
 		return delta, nil, nil
 	}
-	pdbs := kc.PDBs(ctx, namespaces)
+	// The replay packs nodes, and a node holds every namespace's pods, not
+	// only the ones the report is scoped to. Packing only the scoped pods
+	// handed out the room the others occupy: with -n, a VM "fitted" beside
+	// another on a node whose DaemonSets and infrastructure pods the replay
+	// never saw, and a node was reported as emptiable that the scheduler
+	// would refuse to empty (KNOWN-FAILURES 71). So the pods and budgets are
+	// read cluster-wide whatever the scope; only the scoped workloads have
+	// findings, so only they are resized, and the rest are packed as they are.
+	pdbs := kc.PDBs(ctx, nil)
 	for _, p := range pdbs {
 		if p.Blocking {
 			blockers = append(blockers, p.Why)
 		}
 	}
-	pods, err := kc.Pods(ctx, namespaces, pdbs)
+	pods, err := kc.Pods(ctx, nil, pdbs)
 	if err != nil {
-		delta.SelfCheck = fmt.Sprintf("cannot list pods (%v)", err)
+		// Falling back to the scoped pods would produce numbers that look
+		// complete and are not: refuse the replay instead.
+		delta.SelfCheck = fmt.Sprintf("cannot list the pods of every namespace (%v): "+
+			"the node replay needs every pod on a node, so the node-count delta is omitted", err)
 		return delta, nil, blockers
 	}
 	return packing.Replay(inv, pods, report.Sizer(findings)), packing.Commitments(inv, pods), blockers

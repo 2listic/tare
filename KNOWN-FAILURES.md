@@ -1569,6 +1569,34 @@ changes where VMs can go and nothing else. `TestVMMovesOnlyWhereKubeVirtRuns`
 (fails without the fix with the smoke run's `EmptyToday`),
 `TestUnconstrainedPodTakesAnyRoom`, `TestExtendedResourcesAreReadForPlacement`.
 
+## 71. A report scoped to one namespace packed nodes as if it held them alone
+
+**Looked like:** found on a cluster (k8s-experiments tare-vm-day-night, first
+full run, 2026-11-27), with 70 fixed. `kubectl tare report -n tareday` still
+listed the worker holding one web VM under `EmptyToday` in every report, at the
+VM's current 1.5Gi, for the whole day. The scheduler's figures said the other
+worker had 1786 MiB free and the VM requests 1804 MiB. The commitment table
+showed the cause: one pod and 1325 MiB requested on that worker, where the
+scheduler counted 1625 MiB, and four pods on the k3s server, which runs a
+dozen. A controller that waited for tare to say a resize frees the node asked
+six times in the night and was told each time the node was already free.
+
+**Was actually:** the node replay read pods and disruption budgets in the
+report's scope. With `-n`, every pod outside it was invisible: here
+virt-handler and node-exporter (300 MiB on each worker), which the replay
+handed out as free room. The self-check could not catch it, since every pod
+it did see fitted its node. The smoke run's symptom, filed as 70, had this
+cause too: 70 is a real fault (the server offers no `devices.kubevirt.io/kvm`),
+but fixing it alone left the VM fitting on the other worker.
+
+**Fixed by:** the replay reads the pods and budgets of every namespace, whatever
+the scope. Only the scoped workloads have findings, so only they are resized;
+the rest are packed at their current requests, as a report with no `-n` already
+did. If the cluster-wide pod list is refused, the replay is refused
+(`Trustworthy` false, the reason in `SelfCheck`) rather than computed from the
+scoped pods. `TestNodeReplayCountsPodsOutsideTheScope`,
+`TestNodeReplayRefusesWithoutEveryPod` (both fail without the fix).
+
 ## Open, and not yet solved
 
 **KubeVirt support has not met a cluster with VMs.** Everything in 57-60 and
