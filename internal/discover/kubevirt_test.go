@@ -441,3 +441,26 @@ func TestVMControllerAboveIsRead(t *testing.T) {
 		t.Errorf("controllers misread: %v", got)
 	}
 }
+
+// KNOWN-FAILURES 72: a migration's source pod stays Completed on the old node.
+// It is still read (its samples are the VM's history) but marked Finished.
+func TestCompletedLauncherIsFinished(t *testing.T) {
+	old := launcher("vms", "virt-launcher-db-old", "db", "compute")
+	old.Spec.NodeName = "n2"
+	old.Status.Phase = corev1.PodSucceeded
+	cur := launcher("vms", "virt-launcher-db-new", "db", "compute")
+	cur.Status.Phase = corev1.PodRunning
+	c := &Client{cs: fake.NewSimpleClientset(old, cur)}
+	cs, err := c.Containers(context.Background(), []string{"vms"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cs) != 2 {
+		t.Fatalf("want both pods' containers, got %d", len(cs))
+	}
+	for _, ct := range cs {
+		if want := ct.Pod == "virt-launcher-db-old"; ct.Finished != want {
+			t.Errorf("%s: Finished = %v, want %v", ct.Pod, ct.Finished, want)
+		}
+	}
+}

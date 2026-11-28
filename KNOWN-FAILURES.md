@@ -1597,6 +1597,28 @@ did. If the cluster-wide pod list is refused, the replay is refused
 scoped pods. `TestNodeReplayCountsPodsOutsideTheScope`,
 `TestNodeReplayRefusesWithoutEveryPod` (both fail without the fix).
 
+## 72. A migrated VM was reported on both nodes
+
+**Looked like:** found on a cluster (k8s-experiments tare-vm-day-night, first
+full run, 2026-11-27). A VM that had live-migrated once, at setup, two hours
+before, was listed by every report, the TUI included, as running on
+`worker-1 worker-2`: the node it left and the node it runs on.
+
+**Was actually:** a live migration leaves its source virt-launcher pod behind,
+Completed, on the old node, and pod listing returns it. Every container of a
+listed pod was grouped into its workload, so the finished pod's node joined
+`Nodes`, which the report prints and the per-node rules (node utilisation,
+mixed hardware, the largest node) read. For other workloads the finished pod
+was also counted in `Pods`: a Deployment with one replica and one evicted
+(Failed) pod had two.
+
+**Fixed by:** a container records that its pod has finished (`Finished`:
+Succeeded or Failed), and the grouping leaves it out of `Nodes` and `Pods`.
+Its samples are still folded in: a migration source ran the guest until the
+switch-over, and that is the VM's history in the window.
+`TestFinishedPodsAreNotWhereAWorkloadRuns` (fails without the fix),
+`TestCompletedLauncherIsFinished`.
+
 ## Open, and not yet solved
 
 **KubeVirt support has not met a cluster with VMs.** Everything in 57-60 and

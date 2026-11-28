@@ -46,6 +46,12 @@ type Container struct {
 	// the heterogeneity check need to know which.
 	Node string
 
+	// Finished is a pod that has stopped (Succeeded or Failed) and holds no
+	// node any more. Its samples in the window are real history - a VM's
+	// migration source ran the guest until the switch-over - so it is still
+	// observed, but it is not where the workload runs and not one of its pods.
+	Finished bool
+
 	// GPUs is the whole accelerator devices this container requests. A GPU is
 	// an integer extended resource, so this is a count and never a size.
 	GPUs int64
@@ -288,6 +294,7 @@ func (c *Client) fromPod(ctx context.Context, idx *workloadIndex, pod *corev1.Po
 			Workload:     workload,
 			WorkloadKind: kindOf(workload),
 			Node:         pod.Spec.NodeName,
+			Finished:     pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed,
 			QoS:          string(pod.Status.QOSClass),
 			CPURequest:   milli(spec.Resources.Requests, corev1.ResourceCPU),
 			CPULimit:     milli(spec.Resources.Limits, corev1.ResourceCPU),

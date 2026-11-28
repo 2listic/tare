@@ -164,7 +164,13 @@ func aggregate(containers []discover.Container, obs map[metrics.Key]*metrics.Obs
 			}
 			groups[gk] = f
 		}
-		f.Pods++
+		// A finished pod (a VM's migration source, a pod a rollout replaced)
+		// is not where the workload runs, nor one of its pods: listing its
+		// node told a reader the VM ran on two nodes (KNOWN-FAILURES 72). Its
+		// samples are still folded below.
+		if !c.Finished {
+			f.Pods++
+		}
 		if c.VM != nil {
 			if vmis[gk] == nil {
 				vmis[gk] = map[string]bool{}
@@ -172,7 +178,7 @@ func aggregate(containers []discover.Container, obs map[metrics.Key]*metrics.Obs
 			vmis[gk][c.VM.VMI] = true
 			vmiWorkload[c.Namespace+"/"+c.VM.VMI] = c.Workload
 		}
-		if c.Node != "" && !slices.Contains(f.Nodes, c.Node) {
+		if c.Node != "" && !c.Finished && !slices.Contains(f.Nodes, c.Node) {
 			f.Nodes = append(f.Nodes, c.Node)
 		}
 		if c.LastTermError == "OOMKilled" {
