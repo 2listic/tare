@@ -167,8 +167,10 @@ func aggregate(containers []discover.Container, obs map[metrics.Key]*metrics.Obs
 		// A finished pod (a VM's migration source, a pod a rollout replaced)
 		// is not where the workload runs, nor one of its pods: listing its
 		// node told a reader the VM ran on two nodes (KNOWN-FAILURES 72). Its
-		// samples are still folded below.
-		if !c.Finished {
+		// samples are still folded below. A pod still waiting for a node is
+		// not one of its pods either: it holds nothing a smaller request
+		// would free, and counting it multiplied the saving.
+		if c.Replica() {
 			f.Pods++
 		}
 		if c.VM != nil {

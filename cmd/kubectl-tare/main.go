@@ -423,7 +423,12 @@ func coverageNote(containers []discover.Container, obs map[metrics.Key]*metrics.
 		// actually built from.
 		k := row{c.Namespace, c.Workload, c.Name}
 		o := obs[metrics.Key{Namespace: c.Namespace, Pod: c.Pod, Container: c.Name}]
-		if o == nil || o.Samples == 0 {
+		has := o != nil && o.Samples > 0
+		if !has && !c.MetricsExpected() {
+			continue // a Pending or finished pod is not a gap in the backend
+		}
+		cov.Total++
+		if !has {
 			cov.Missing++
 			missingIn[k]++
 		} else {
@@ -431,9 +436,8 @@ func coverageNote(containers []discover.Container, obs map[metrics.Key]*metrics.
 		}
 	}
 	if cov.Missing == 0 {
-		return "", cov
+		return "", report.Coverage{}
 	}
-	cov.Total = len(containers)
 	for k, n := range missingIn {
 		if !covered[k] {
 			cov.Dark += n

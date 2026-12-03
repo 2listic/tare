@@ -1619,6 +1619,32 @@ switch-over, and that is the VM's history in the window.
 `TestFinishedPodsAreNotWhereAWorkloadRuns` (fails without the fix),
 `TestCompletedLauncherIsFinished`.
 
+## 73. Pods that cannot have series were counted as missing coverage
+
+**Looked like:** found on a test cluster (2026-12-01). `tare check` warned
+"only 71 of 81 containers in scope have metrics", and diffing the pod list
+against Prometheus showed every scrape target healthy. The ten were one Pending
+ceph-csi provisioner pod (7 containers, no node), two Succeeded CronJob runs,
+and a tare-agent pod started minutes before.
+
+**Was actually:** both coverage counts, `check`'s and the report's header note,
+put every container of every listed pod in the denominator. A Pending pod has
+not run, so cAdvisor has nothing to report; a short Job can end between two
+scrapes. Neither is the backend missing anything, and the warning sent the
+reader looking for a broken scrape. The same unscheduled pod was also counted
+in `Pods`, which multiplies the reclaimable total, so a Deployment with one
+replica stuck Pending had its saving overstated by that replica.
+
+**Fixed by:** a container records that its pod is `Pending`. A Pending or
+finished pod with no series is left out of both coverage counts; one that was
+scraped still counts as covered (`MetricsExpected`). The grouping leaves an
+unscheduled Pending pod out of `Pods` (`Replica`); one already bound to a node
+has its requests reserved there and still counts. A Pending row whose workload
+has no other pod is still a NO-DATA row, as it should be.
+`TestCoverageIgnoresPodsThatCannotHaveSeries` and
+`TestUnscheduledPodIsNotAReplica` (both fail without the fix),
+`TestPendingPodIsPending`.
+
 ## Open, and not yet solved
 
 **KubeVirt support has not met a cluster with VMs.** Everything in 57-60 and

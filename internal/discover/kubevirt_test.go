@@ -462,5 +462,28 @@ func TestCompletedLauncherIsFinished(t *testing.T) {
 		if want := ct.Pod == "virt-launcher-db-old"; ct.Finished != want {
 			t.Errorf("%s: Finished = %v, want %v", ct.Pod, ct.Finished, want)
 		}
+		if ct.Pending {
+			t.Errorf("%s: Pending set on a pod that is not Pending", ct.Pod)
+		}
+	}
+}
+
+// A pod in phase Pending is marked so coverage and the replica count can leave
+// it out until it runs.
+func TestPendingPodIsPending(t *testing.T) {
+	p := launcher("vms", "virt-launcher-db-new", "db", "compute")
+	p.Status.Phase = corev1.PodPending
+	c := &Client{cs: fake.NewSimpleClientset(p)}
+	cs, err := c.Containers(context.Background(), []string{"vms"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ct := range cs {
+		if !ct.Pending || ct.Finished {
+			t.Errorf("%s/%s: Pending=%v Finished=%v, want Pending only", ct.Pod, ct.Name, ct.Pending, ct.Finished)
+		}
+	}
+	if len(cs) == 0 {
+		t.Fatal("no containers")
 	}
 }
