@@ -127,7 +127,9 @@ func TestUnsettledChurnIsStillHeld(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := runOne(t, churnContainer(), tc.obs, analyze.Cluster{})
-			if f.Verdict != analyze.Unverified {
+			// An OOM event makes it SATURATED, which outranks UNVERIFIED and
+			// is held all the same.
+			if f.Verdict != analyze.Unverified && !(tc.obs.OOMEvents > 0 && f.Verdict == analyze.Saturated) {
 				t.Errorf("verdict = %s, want UNVERIFIED", f.Verdict)
 			}
 			if f.Has(analyze.RestartChurnSettled) {

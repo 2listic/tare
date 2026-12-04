@@ -69,6 +69,18 @@ type Finding struct {
 	Restarts  float64
 	Samples   int
 
+	// RestartPod and RestartNode name the pod a restart churn reason is
+	// about, and the node it ran on; LastRestart is when it last restarted,
+	// in unix seconds, zero when unknown; RestartCause is oom, clean,
+	// app-error or unknown (see churn.go). Empty unless a pod restarted at
+	// least RestartChurn times.
+	RestartPod   string
+	RestartNode  string
+	LastRestart  float64
+	RestartCause string
+	// churn is every restarting pod's detail, for decide.
+	churn churnEvidence
+
 	Ceilings []ceilings.Ceiling
 
 	MemEarly      float64

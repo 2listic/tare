@@ -1,5 +1,7 @@
 package analyze
 
+import "time"
+
 // Thresholds are the decision boundaries. They are struct fields rather than
 // constants so the simulator can sweep them.
 type Thresholds struct {
@@ -93,6 +95,10 @@ type Thresholds struct {
 	// container has not run long enough at any one size to be sized from its
 	// own usage.
 	RestartChurn float64
+	// RestartQuiet: churn whose last restart is at least this old, by the
+	// data's own clock, and whose cause is known not to be memory, is
+	// history rather than a crash loop, and the container is sized.
+	RestartQuiet time.Duration
 	// IdleCPUMillicores: a container whose PEAK CPU across the whole window
 	// stays below this is doing no measurable work. The peak is the right
 	// statistic here and a percentile is not: a job that runs for ten minutes
@@ -198,6 +204,9 @@ func DefaultThresholds() Thresholds {
 		// 40 hours, and a single restart inside a multi-day window is that
 		// working as intended rather than a container that cannot stay up.
 		RestartChurn: 3,
+		// Three days: longer than a weekend, so a crash loop on Friday is
+		// not set aside by Monday's run. Unswept.
+		RestartQuiet: 72 * time.Hour,
 
 		PlateauRatio: 0.90,
 		// 5m of CPU. A container genuinely serving traffic does not peak below

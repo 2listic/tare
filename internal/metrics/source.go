@@ -38,6 +38,12 @@ const (
 	// SigCPUWait is tare-agent's CPU wait, the saturation signal for nodes
 	// without PSI. See cpuwait.go.
 	SigCPUWait Signal = "cpu-wait"
+	// What a restart was and when: see restarts.go. All optional; without
+	// them a restarting container's cause is unknown, never "not memory".
+	SigRestartAt  Signal = "restart-time"
+	SigTermReason Signal = "termination-reason"
+	SigExitCode   Signal = "exit-code"
+	SigPodNode    Signal = "pod-node"
 )
 
 // SaturationSignals are the ones that reveal a container is being starved.
@@ -102,6 +108,18 @@ type Observation struct {
 
 	OOMEvents float64
 	Restarts  float64
+
+	// The last restart, from kube-state-metrics (restarts.go), each valid
+	// only under its signal. LastRestart is when the restart count last
+	// rose, in unix seconds. LastTermReason is the reason of the most recent
+	// termination, LastTermAt when it was last reported, LastTermExitCode its
+	// exit code. Node is the pod's node, set only for containers that
+	// restarted, so a pod that no longer exists can still be named.
+	LastRestart      float64
+	LastTermReason   string
+	LastTermAt       float64
+	LastTermExitCode float64
+	Node             string
 
 	// CPUWait is tare-agent's view of the container, valid when Has(SigCPUWait).
 	CPUWait CPUWait

@@ -194,6 +194,7 @@ func aggregate(containers []discover.Container, obs map[metrics.Key]*metrics.Obs
 			continue
 		}
 		fold(f, o, true, th)
+		foldRestart(f, o, k.Pod, c.Node)
 		spans[gk] = append(spans[gk], o)
 
 		// The memory trend is a per-pod pair, and the two halves must come from
@@ -234,6 +235,7 @@ func aggregate(containers []discover.Container, obs map[metrics.Key]*metrics.Obs
 			continue
 		}
 		fold(f, o, false, th)
+		foldRestart(f, o, k.Pod, o.Node)
 		spans[gk] = append(spans[gk], o)
 	}
 

@@ -53,6 +53,8 @@ func Redact(r *Report) {
 		for _, n := range f.Nodes {
 			add(n)
 		}
+		add(f.RestartPod)
+		add(f.RestartNode)
 		add(f.Constraints.HPAName)
 		add(f.Constraints.VPAName)
 		if f.VM != nil {
@@ -110,6 +112,7 @@ func Redact(r *Report) {
 		f.Container = rep(f.Container)
 		f.Image = rep(f.Image)
 		f.Nodes = repEach(rep, f.Nodes)
+		f.RestartPod, f.RestartNode = rep(f.RestartPod), rep(f.RestartNode)
 		f.NodeClasses = repEach(rep, f.NodeClasses)
 		f.Constraints.HPAName = rep(f.Constraints.HPAName)
 		f.Constraints.VPAName = rep(f.Constraints.VPAName)
