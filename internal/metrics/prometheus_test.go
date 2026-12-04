@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -18,13 +19,16 @@ type fakeProm struct {
 	// respond decides what each query gets. It receives the raw expression.
 	respond func(expr string) (body string, status int)
 	seen    []string
+	mu      sync.Mutex // queries arrive concurrently
 }
 
 func newFakeProm(respond func(expr string) (string, int)) *fakeProm {
 	f := &fakeProm{respond: respond}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		expr := r.URL.Query().Get("query")
+		f.mu.Lock()
 		f.seen = append(f.seen, expr)
+		f.mu.Unlock()
 		body, status := f.respond(expr)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
