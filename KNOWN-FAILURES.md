@@ -1645,6 +1645,38 @@ has no other pod is still a NO-DATA row, as it should be.
 `TestUnscheduledPodIsNotAReplica` (both fail without the fix),
 `TestPendingPodIsPending`.
 
+## 74. Every restart churn was held, with only a count to explain it
+
+**Looked like:** issue #20. Many `UNVERIFIED` rows on a real cluster, each with
+`RESTART_CHURN` and the sentence "container restarted N times in the window".
+A burst of restarts a week ago, on a pod stable since, read exactly like a
+crash loop happening now, and the reader could not tell which pod or node had
+restarted, why, or when: `Restarts` is the max over the workload's pods.
+
+**Was actually:** the only restart signal read was the count. The time of the
+last restart, the termination reason and the exit code were never queried.
+
+**Fixed by:** kube-state-metrics is now asked when the restart count last rose
+(`changes()` over the window), the last termination reason (one query per
+reason, the most recent wins) and exit code, and, for a pod that no longer
+exists, its node (`kube_pod_info`). A container is released, and sized, only
+when every pod that churned restarted last at least `RestartQuiet` (72h) before
+the end of the data AND for a cause known not to be memory: `Completed` with
+exit 0, or `Error` with a known exit code other than 137 or 128. It gets
+`RESTART_CHURN_SETTLED`. Everything else is held as before: a recent restart,
+`OOMKilled` or an OOM event, `StartError`/`ContainerCannotRun`/128 (how an
+OOMKill during init shows up, the slow-leaker of the original churn hold),
+137 without an OOM event, and any metric missing. Unknown is never "not
+memory". Both reasons name the pod, node, reason, exit code and restart age,
+and `--redact` hashes the pod and node. `TestSettledChurnWithKnownNonMemoryCauseIsSized`,
+`TestUnsettledChurnIsStillHeld`, `TestOneSettledReplicaDoesNotReleaseAnother`,
+`TestRestartCauseIsRead`, `TestRestartCauseMissingIsUnknown`,
+`TestRedactHidesRestartPodAndNode`.
+
+**Cost:** five more queries per report, and one more when anything restarted.
+A cluster whose kube-state-metrics predates the exit-code metric releases
+nothing, which is today's behaviour.
+
 ## Open, and not yet solved
 
 **KubeVirt support has not met a cluster with VMs.** Everything in 57-60 and

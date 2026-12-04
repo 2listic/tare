@@ -62,6 +62,7 @@ func decide(f *Finding, window time.Duration, th Thresholds) {
 	f.RecMem = sizeMemRequest(f, th, floor)
 	f.RecMemLimit = memLimitFor(f.RecMem, th)
 
+	churning := churnHolds(f, th)
 	switch {
 	case st.any():
 		holdStarved(f, th, st)
@@ -69,10 +70,10 @@ func decide(f *Finding, window time.Duration, th Thresholds) {
 		// keeps restarting must not have the other one reduced either: a
 		// CPU-throttled container with 34 restarts was being told to cut
 		// memory sized from the samples of a container that kept dying.
-		if f.Restarts >= th.RestartChurn {
+		if churning {
 			holdRestartChurn(f, th, st)
 		}
-	case f.Restarts >= th.RestartChurn:
+	case churning:
 		holdRestartChurn(f, th, starved{})
 	default:
 		if idleReason := isIdle(f, window, th); idleReason != nil {
@@ -562,9 +563,7 @@ func holdRestartChurn(f *Finding, th Thresholds, held starved) {
 	if !held.any() {
 		f.Verdict = Unverified
 	}
-	f.Reasons = append(f.Reasons, measured(RestartChurn, f.Restarts, float64(th.RestartChurn), Count, fmt.Sprintf(
-		"container restarted %.0f times in the window, so its usage describes a container that kept dying rather than one running at this size; no reduction is proposed. A kill during container init is never recorded as an OOM event, so the absence of one is not evidence that this allocation is adequate.",
-		f.Restarts)))
+	f.Reasons = append(f.Reasons, measuredAbout(RestartChurn, f.RestartPod, f.Restarts, float64(th.RestartChurn), Count, churnHeldText(f, th)))
 	if !held.cpu {
 		ratchetCPU(f)
 	}

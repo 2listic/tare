@@ -127,7 +127,7 @@ func (p *Prom) Observe(namespaces []string, window time.Duration) (map[Key]*Obse
 	out := map[Key]*Observation{}
 	p.health = p.health[:0]
 
-	for _, q := range observeQueries(selector(namespaces), window) {
+	for _, q := range append(observeQueries(selector(namespaces), window), restartQueries(selector(namespaces), window)...) {
 		samples, err := p.query(q.expr)
 		p.health = append(p.health, SignalHealth{
 			Signal: q.signal, Query: q.expr, Err: err,
@@ -158,6 +158,7 @@ func (p *Prom) Observe(namespaces []string, window time.Duration) (map[Key]*Obse
 	dropStartupTrends(out, window, time.Now())
 	dropHalfTrends(out)
 	p.attribute(namespaces, window, out)
+	p.placeRestarts(namespaces, window, out)
 	return out, nil
 }
 

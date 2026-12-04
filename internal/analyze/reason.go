@@ -42,6 +42,10 @@ const (
 	MemLimitUnderused    Code = "MEM_LIMIT_UNDERUSED"
 	CPUAtLimit           Code = "CPU_PINNED_AT_LIMIT"
 
+	// RestartChurnSettled: restarted often enough to churn, but not
+	// recently and for a known cause other than memory, so it is sized.
+	RestartChurnSettled Code = "RESTART_CHURN_SETTLED"
+
 	// How the recommendation was arrived at.
 	CPUFloor   Code = "CPU_FLOOR"
 	MemFloor   Code = "MEM_FLOOR"
