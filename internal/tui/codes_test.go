@@ -227,3 +227,55 @@ func TestTUIFooterNamesCodeKeys(t *testing.T) {
 		t.Error("the help line still advertises 'e explain'")
 	}
 }
+
+// TestTUIExplanationSitsBelowThePlots: opening a code's explanation must not
+// move the cpu and memory plots. The explanation goes under them, where the
+// old 'e' evidence went, so sentences of different lengths only change what
+// is below the plots.
+func TestTUIExplanationSitsBelowThePlots(t *testing.T) {
+	m := demoModel(t)
+	f := openRow(t, m, 2)
+	m.fetchPending()
+	codes, texts := explainPairs(f)
+	const w, h = 160, 200 // tall enough that nothing scrolls
+
+	m.key(keyRight)
+	before := strings.Split(frame(m, w, h), "\n")
+	plotAt := -1
+	for i, l := range before {
+		if strings.Contains(l, "per column") {
+			plotAt = i // the last plot's header: the memory plot
+		}
+	}
+	if plotAt < 0 {
+		t.Fatalf("no plot in the frame:\n%s", strings.Join(before, "\n"))
+	}
+
+	for i := range codes[:2] {
+		if i > 0 {
+			m.key(keyRight)
+		}
+		if i == 0 {
+			m.key(keyEnter)
+		}
+		after := strings.Split(frame(m, w, h), "\n")
+		at := -1
+		for j, l := range after {
+			if explained(l, codes[i], texts[i]) {
+				at = j
+			}
+		}
+		if at < 0 {
+			t.Fatalf("%s: explanation not shown", codes[i])
+		}
+		if at <= plotAt {
+			t.Errorf("%s: explanation on line %d, above the plot at line %d", codes[i], at, plotAt)
+		}
+		for j := 0; j < at && j < len(before); j++ {
+			if render.StripANSI(after[j]) != render.StripANSI(before[j]) && !strings.Contains(before[j], "codes") {
+				t.Errorf("%s: line %d moved when the explanation opened:\nbefore %q\nafter  %q", codes[i], j, before[j], after[j])
+				break
+			}
+		}
+	}
+}
