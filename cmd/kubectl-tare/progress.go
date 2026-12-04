@@ -27,6 +27,13 @@ func progressf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "... "+format+"\n", args...)
 }
 
+// queryProgress is one line per Prometheus query as it finishes, numbered
+// within its set: on a month-long window a single query can take a minute,
+// and naming it says which one the run is waiting for.
+func queryProgress(done, total int, name string, took time.Duration) {
+	progressf("query %d/%d %s %.1fs", done, total, name, took.Seconds())
+}
+
 func scopeName(namespaces []string) string {
 	if len(namespaces) == 0 {
 		return "every namespace"

@@ -47,7 +47,8 @@ func TestTUIFrameFits(t *testing.T) {
 // TestTUIEvidenceIsHiddenUntilAsked is the reason this mode exists. `-v` prints
 // the evidence for every row at once, which on a real cluster is a log rather
 // than a report. Expanding a row shows data - the resources, what was measured,
-// the codes - and the sentences only on 'e'.
+// the codes - and a code's sentence only once that code is selected (→, then
+// Enter). The old global 'e' toggle is gone.
 func TestTUIEvidenceIsHiddenUntilAsked(t *testing.T) {
 	m := demoModel(t)
 	// Short enough to survive the evidence wrapper, which breaks on spaces.
@@ -66,12 +67,18 @@ func TestTUIEvidenceIsHiddenUntilAsked(t *testing.T) {
 		}
 	}
 	if strings.Contains(f, sentence) {
-		t.Error("expanding a row printed the prose; it belongs behind 'e'")
+		t.Error("expanding a row printed the prose; it belongs behind the code")
 	}
 	m.key([]byte{'e'})
-	if !strings.Contains(frame(m, 120, 40), sentence) {
-		t.Error("'e' did not bring the sentences back")
+	if strings.Contains(frame(m, 120, 40), sentence) {
+		t.Error("'e' still prints the sentences")
 	}
+	m.key([]byte("\x1b[C")) // → selects MEM_LEAK
+	m.key([]byte{'\r'})
+	if f := frame(m, 120, 40); !strings.Contains(f, "MEM_LEAK  memory grew") || !strings.Contains(f, sentence) {
+		t.Errorf("selecting MEM_LEAK did not show its sentence:\n%s", f)
+	}
+	m.key([]byte{0x1b}) // back to row level
 	m.key([]byte{'\r'})
 	if strings.Contains(frame(m, 120, 40), "RECOMMENDED") {
 		t.Error("collapsing a row did not hide its detail again")

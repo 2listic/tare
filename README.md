@@ -81,6 +81,9 @@ stdout is data, stderr is the summary and warnings. Sections start with
 evidence codes are a stable API.
 
 `--prometheus <url>` overrides discovery; `--timeout 30m` for large clusters;
+`--prom-concurrency N` (default 6) runs that many Prometheus queries at once,
+all evaluated at the same instant, so the report does not depend on it (`1` runs
+them one after another);
 `--node-watts` and `--grid-intensity` add an energy/CO2 estimate to `-o wide`.
 
 ## Permissions
@@ -97,6 +100,17 @@ what it lost; `kubectl tare check` tells you which.
 - A cyclic leak and an undersized container look the same.
 - No latency/SLO input, no Spark/Flink, init containers or pod-level resources.
   Nothing is applied automatically.
+- **KubeVirt VM verdicts are experimental.** VMs are sized in VM terms (vCPUs,
+  guest memory, `vm/` rows, `-o patch` on the VirtualMachine), but so far only
+  against the simulator and one small lab cluster, never a production one. The
+  VM thresholds (vCPU delay, guest swap and major faults, the guest shrink
+  ratio) are chosen with margin, not swept like the container ones, and the
+  `kubevirt_vmi_*` queries, the vCPU `state` label value and the migration
+  labels are written from KubeVirt's metric reference. Guest memory is only
+  lowered on the guest's own report (balloon driver), vCPU counts are advice
+  only, and a VM sized by an instancetype or managed by a VirtualMachinePool or
+  VirtualMachineInstanceReplicaSet is not patched. Review every VM change by
+  hand. See `DICTIONARY.md` (KubeVirt VMs).
 
 ## Development
 

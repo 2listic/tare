@@ -125,6 +125,21 @@ func runCheck(ctx context.Context, out io.Writer, kc *discover.Client, namespace
 		}
 	}
 
+	if kc.KubeVirtInstalled() {
+		fmt.Fprintln(out, "\nkubevirt (virt-handler series)")
+		for _, c := range src.PreflightVMs(namespaces) {
+			switch {
+			case c.Err != nil:
+				mark(out, false, c.Metric, c.Err.Error())
+			case c.Series == 0:
+				mark(out, false, c.Metric, "absent: "+c.Buys)
+				degraded = append(degraded, c.Metric)
+			default:
+				mark(out, true, c.Metric, fmt.Sprintf("%d series", c.Series))
+			}
+		}
+	}
+
 	fmt.Fprintln(out, "\ntare-agent")
 	if !checkAgent(out, src.Agent(namespaces, window), psiOK) {
 		degraded = append(degraded, "tare-agent")
@@ -154,15 +169,26 @@ func checkCoverage(ctx context.Context, kc *discover.Client, src *metrics.Prom, 
 	if err != nil {
 		return "could not be measured: " + err.Error(), false
 	}
+	return coverageVerdict(containers, covered, all)
+}
 
+// coverageVerdict is checkCoverage without the cluster: the containers in
+// scope against the keys the backend holds series for.
+func coverageVerdict(containers []discover.Container, covered map[metrics.Key]bool, all bool) (string, bool) {
 	missingBy := map[string]int{}
 	var total, have int
 	for _, c := range containers {
 		if !all && discover.SkipNamespace(c.Namespace) {
 			continue
 		}
+		has := covered[metrics.Key{Namespace: c.Namespace, Pod: c.Pod, Container: c.Name}]
+		if !has && !c.MetricsExpected() {
+			// A Pending pod has not run and a finished one may have ended
+			// between scrapes: neither is the backend missing anything.
+			continue
+		}
 		total++
-		if covered[metrics.Key{Namespace: c.Namespace, Pod: c.Pod, Container: c.Name}] {
+		if has {
 			have++
 			continue
 		}

@@ -46,6 +46,19 @@ type Container struct {
 	// the heterogeneity check need to know which.
 	Node string
 
+	// Finished is a pod that has stopped (Succeeded or Failed) and holds no
+	// node any more. Its samples in the window are real history - a VM's
+	// migration source ran the guest until the switch-over - so it is still
+	// observed, but it is not where the workload runs and not one of its pods.
+	Finished bool
+
+	// Pending is a pod that has not started all its containers yet: waiting
+	// for a node, pulling images, or running init containers. Until it runs
+	// there is nothing for cAdvisor to report, so a Pending pod with no
+	// series is not a gap in the backend, and an unscheduled one holds no
+	// node and is not yet one of the workload's pods.
+	Pending bool
+
 	// GPUs is the whole accelerator devices this container requests. A GPU is
 	// an integer extended resource, so this is a count and never a size.
 	GPUs int64
@@ -64,6 +77,27 @@ type Container struct {
 
 	Spec          ceilings.Container
 	LastTermError string // e.g. "OOMKilled"
+
+	// VM is set on the compute container of a KubeVirt virt-launcher pod:
+	// the VirtualMachine whose spec this container's resources are derived
+	// from. Nil for every other container, including the pod's others.
+	VM *VMSpec
+}
+
+// Replica reports whether this pod counts as one of its workload's pods: it
+// has not finished, and it is not still waiting for a node. A pod the
+// scheduler has not placed holds nothing anywhere, so counting it multiplies
+// a saving that nothing would free.
+func (c Container) Replica() bool {
+	return !c.Finished && !(c.Pending && c.Node == "")
+}
+
+// MetricsExpected reports whether the backend should hold series for this
+// container. A Pending pod has not run yet and a finished one may have ended
+// between two scrapes, so for those a missing series is not a coverage gap.
+// Series that do exist still count as coverage.
+func (c Container) MetricsExpected() bool {
+	return !c.Finished && !c.Pending
 }
 
 // Client wraps the Kubernetes clientset.
@@ -270,6 +304,7 @@ func podListHelp(ns string, err error) string {
 
 func (c *Client) fromPod(ctx context.Context, idx *workloadIndex, pod *corev1.Pod) []Container {
 	workload := idx.ownerOf(ctx, pod)
+	vm := idx.vmFor(ctx, pod)
 
 	var out []Container
 	for i := range pod.Spec.Containers {
@@ -282,6 +317,8 @@ func (c *Client) fromPod(ctx context.Context, idx *workloadIndex, pod *corev1.Po
 			Workload:     workload,
 			WorkloadKind: kindOf(workload),
 			Node:         pod.Spec.NodeName,
+			Finished:     pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed,
+			Pending:      pod.Status.Phase == corev1.PodPending,
 			QoS:          string(pod.Status.QOSClass),
 			CPURequest:   milli(spec.Resources.Requests, corev1.ResourceCPU),
 			CPULimit:     milli(spec.Resources.Limits, corev1.ResourceCPU),
@@ -294,6 +331,9 @@ func (c *Client) fromPod(ctx context.Context, idx *workloadIndex, pod *corev1.Po
 		}
 		cc.Spec = specFor(spec, cc.MemLimit)
 		cc.LastTermError = lastTermination(pod, spec.Name)
+		if vm != nil && spec.Name == VMComputeContainer {
+			cc.VM = vm
+		}
 		out = append(out, cc)
 	}
 	return out

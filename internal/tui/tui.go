@@ -5,7 +5,6 @@ package tui
 import (
 	"fmt"
 	"os"
-	"slices"
 	"strings"
 
 	"golang.org/x/term"
@@ -47,7 +46,8 @@ type tuiModel struct {
 	cursor   int    // index into visible()
 	offset   int    // first visible row, for scrolling
 	expanded map[int]bool
-	explain  bool // expanded rows also show the sentences behind the codes
+	focus    codeFocus // the selected code of the cursor row, if any
+	hits     []tuiHit  // what each screen line of the last frame shows, for clicks
 
 	usage     func(analyze.Finding) (cpu, mem metrics.Series, err error)
 	usageNote string // why there is no plot, when usage is nil
@@ -62,8 +62,8 @@ type tuiRow struct {
 	cpu, mem   string
 	pressure   string
 	withheld   bool
-	detail     []string // the resource table, always shown when expanded
-	evidence   []string // the sentences, shown when explain is on
+	detail     []string    // the resource table, always shown when expanded
+	codes      []codeToken // selectable; a code's sentence is shown on request
 
 	finding analyze.Finding
 	plot    *tuiPlot // nil until fetched
@@ -77,21 +77,10 @@ type tuiPlot struct {
 func newTUIModel(r *report.Report) *tuiModel {
 	m := &tuiModel{
 		source: r.Source, window: r.Window, missing: analyze.GapTexts(r.Missing), demo: r.Demo,
-		expanded: map[int]bool{},
-		usage:    r.Usage, usageNote: r.UsageNote, pending: -1,
+		expanded: map[int]bool{}, focus: noFocus,
+		usage: r.Usage, usageNote: r.UsageNote, pending: -1,
 	}
 	for _, f := range r.Findings {
-		var ev []string
-		ev = append(ev, analyze.ReasonTexts(f.Reasons)...)
-		for _, c := range f.Ceilings {
-			ev = append(ev, render.CeilingLine(c))
-		}
-		if len(f.Missing) > 0 {
-			ev = append(ev, "not measured for this container: "+strings.Join(render.MissingNames(f), ", "))
-		}
-		if len(ev) == 0 {
-			ev = []string{"No caveats were recorded for this container."}
-		}
 		m.rows = append(m.rows, tuiRow{
 			verdict:    string(f.Verdict),
 			confidence: string(f.Confidence),
@@ -102,7 +91,7 @@ func newTUIModel(r *report.Report) *tuiModel {
 			pressure:   render.PressureCell(f),
 			withheld:   f.RecCPU == 0 && f.RecMem == 0,
 			detail:     tuiDetail(f),
-			evidence:   ev,
+			codes:      codeTokens(f),
 			finding:    f,
 		})
 	}
@@ -190,7 +179,7 @@ func (m *tuiModel) lines(width, height int) []string {
 	vis := m.visible()
 
 	head := m.header(width)
-	foot := m.footer(width, len(vis))
+	foot := m.footer(width, vis)
 	body := height - len(head) - len(foot)
 	if body < 1 {
 		body = 1
@@ -200,24 +189,38 @@ func (m *tuiModel) lines(width, height int) []string {
 	// evidence scrolls with it rather than being a separate pane that can
 	// disagree with the selection.
 	type line struct {
-		text string
-		sel  int // index into vis, -1 for evidence continuation lines
+		text  string
+		sel   int // index into vis, -1 for evidence continuation lines
+		row   int // index into vis of the row this line belongs to
+		spans []codeSpan
 	}
 	var flat []line
+	focusAt := -1 // the last line of the selected code and its explanation
 	for vi, ri := range vis {
-		flat = append(flat, line{m.rowLine(m.rows[ri], width, vi == m.cursor, m.expanded[ri]), vi})
+		flat = append(flat, line{m.rowLine(m.rows[ri], width, vi == m.cursor, m.expanded[ri]), vi, vi, nil})
 		if !m.expanded[ri] {
 			continue
 		}
-		for _, d := range slices.Concat(m.rows[ri].detail, m.plotLines(ri, width-13)) {
-			flat = append(flat, line{"      " + render.Clip(d, width-7), -1})
+		for _, d := range m.rows[ri].detail {
+			flat = append(flat, line{"      " + render.Clip(d, width-7), -1, vi, nil})
 		}
-		if !m.explain {
-			continue
+		code, open := m.focusOn(ri, vis)
+		cl, cs := codeLines(m.rows[ri].codes, width, code)
+		for i := range cl {
+			for _, s := range cs[i] {
+				if s.code == code {
+					focusAt = len(flat)
+				}
+			}
+			flat = append(flat, line{cl[i], -1, vi, cs[i]})
 		}
-		for _, e := range m.rows[ri].evidence {
-			for _, w := range render.Wrap(e, width-8) {
-				flat = append(flat, line{ansiDim + "      " + w + ansiReset, -1})
+		for _, d := range m.plotLines(ri, width-13) {
+			flat = append(flat, line{"      " + render.Clip(d, width-7), -1, vi, nil})
+		}
+		if open {
+			for _, l := range explanation(m.rows[ri].codes, width, code) {
+				focusAt = len(flat)
+				flat = append(flat, line{l, -1, vi, nil})
 			}
 		}
 	}
@@ -237,6 +240,9 @@ func (m *tuiModel) lines(width, height int) []string {
 	if cursorAt >= m.offset+body {
 		m.offset = cursorAt - body + 1
 	}
+	if focusAt >= m.offset+body {
+		m.offset = focusAt - body + 1 // the selected code and its sentence
+	}
 	if m.offset > len(flat)-body {
 		m.offset = len(flat) - body
 	}
@@ -245,11 +251,17 @@ func (m *tuiModel) lines(width, height int) []string {
 	}
 
 	out := head
+	m.hits = make([]tuiHit, 0, height)
+	for range head {
+		m.hits = append(m.hits, tuiHit{row: -1})
+	}
 	for i := m.offset; i < m.offset+body; i++ {
 		if i < len(flat) {
 			out = append(out, flat[i].text)
+			m.hits = append(m.hits, tuiHit{row: flat[i].row, head: flat[i].sel >= 0, spans: flat[i].spans})
 		} else {
 			out = append(out, "")
+			m.hits = append(m.hits, tuiHit{row: -1})
 		}
 	}
 	return append(out, foot...)
@@ -289,14 +301,20 @@ func (m *tuiModel) header(width int) []string {
 	return append(out, ansiDim+render.Pad(render.Clip("  VERDICT     CONF    WORKLOAD", width), width)+ansiReset)
 }
 
-func (m *tuiModel) footer(width, n int) []string {
-	keys := " ↑↓ move   ⏎ details   e explain   / search   a s w i l u filter   q quit"
+func (m *tuiModel) footer(width int, vis []int) []string {
+	n := len(vis)
+	focused := false
+	if m.cursor < n {
+		code, _ := m.focusOn(vis[m.cursor], vis)
+		focused = code >= 0
+	}
+	keys := m.footerKeys(width, n, focused)
 	if m.scanning {
-		keys = " typing a filter — ⏎ accept, esc cancel"
+		keys = " typing a filter — ⏎ accept, esc cancel" + fmt.Sprintf("   (%d shown)", n)
 	}
 	return []string{
 		ansiDim + render.Pad(render.Clip(" "+m.summary, width), width) + ansiReset,
-		ansiRev + render.Pad(render.Clip(keys+fmt.Sprintf("   (%d shown)", n), width), width) + ansiReset,
+		ansiRev + render.Pad(render.Clip(keys, width), width) + ansiReset,
 	}
 }
 
@@ -365,7 +383,7 @@ func Run(r *report.Report) error {
 		return fmt.Errorf("cannot put the terminal in raw mode: %w", err)
 	}
 	restore := func() {
-		fmt.Print("\x1b[?25h\x1b[?1049l") // cursor back, leave the alternate screen
+		fmt.Print(mouseOff + "\x1b[?25h\x1b[?1049l") // mouse off, cursor back, leave the alternate screen
 		term.Restore(fd, state)
 	}
 	defer restore()
@@ -376,10 +394,10 @@ func Run(r *report.Report) error {
 		}
 	}()
 
-	fmt.Print("\x1b[?1049h\x1b[?25l") // alternate screen, hide cursor
+	fmt.Print("\x1b[?1049h\x1b[?25l" + mouseOn) // alternate screen, hide cursor, report clicks
 
 	m := newTUIModel(r)
-	buf := make([]byte, 16)
+	buf := make([]byte, 256) // room for a burst of mouse reports
 	for {
 		w, h, err := term.GetSize(int(os.Stdout.Fd()))
 		if err != nil || w <= 0 {
@@ -453,16 +471,31 @@ func (m *tuiModel) plotLines(ri, width int) []string {
 func (m *tuiModel) key(b []byte) bool {
 	vis := m.visible()
 
+	if isMouse(b) {
+		if !m.scanning {
+			m.mouse(b)
+		}
+		return false
+	}
+
 	// An escape sequence: arrow keys arrive as ESC [ A..D.
 	if len(b) >= 3 && b[0] == 0x1b && b[1] == '[' {
 		switch b[2] {
 		case 'A':
+			m.focus = noFocus
 			m.move(-1, vis)
 		case 'B':
+			m.focus = noFocus
 			m.move(1, vis)
+		case 'C':
+			m.codeKey(1, vis)
+		case 'D':
+			m.codeKey(-1, vis)
 		case '5':
+			m.focus = noFocus
 			m.move(-10, vis)
 		case '6':
+			m.focus = noFocus
 			m.move(10, vis)
 		}
 		return false
@@ -490,9 +523,13 @@ func (m *tuiModel) key(b []byte) bool {
 	switch b[0] {
 	case 'q', 0x03: // q, Ctrl-C
 		return true
+	case 0x1b: // esc: leave the codes
+		m.focus = noFocus
 	case 'j':
+		m.focus = noFocus
 		m.move(1, vis)
 	case 'k':
+		m.focus = noFocus
 		m.move(-1, vis)
 	case 'g':
 		m.cursor, m.offset = 0, 0
@@ -500,14 +537,12 @@ func (m *tuiModel) key(b []byte) bool {
 		m.cursor = max(len(vis)-1, 0) // an empty view has no last row
 	case '\r', '\n', ' ':
 		if m.cursor < len(vis) {
-			ri := vis[m.cursor]
-			m.expanded[ri] = !m.expanded[ri]
-			if m.expanded[ri] && m.rows[ri].plot == nil && m.usage != nil {
-				m.pending = ri
+			if code, _ := m.focusOn(vis[m.cursor], vis); code >= 0 {
+				m.focus.open = !m.focus.open // a selected code: its explanation
+				break
 			}
 		}
-	case 'e':
-		m.explain = !m.explain
+		m.toggleRow(vis)
 	case '/':
 		m.scanning, m.search = true, ""
 	case 'a':
@@ -524,6 +559,17 @@ func (m *tuiModel) key(b []byte) bool {
 		m.setFilter("UNVERIFIED")
 	}
 	return false
+}
+
+// toggleRow opens or closes the cursor row, queueing its usage plot.
+func (m *tuiModel) toggleRow(vis []int) {
+	if m.cursor < len(vis) {
+		ri := vis[m.cursor]
+		m.expanded[ri] = !m.expanded[ri]
+		if m.expanded[ri] && m.rows[ri].plot == nil && m.usage != nil {
+			m.pending = ri
+		}
+	}
 }
 
 // setFilter resets the cursor: keeping an index across a filter change selects
