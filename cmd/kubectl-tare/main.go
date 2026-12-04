@@ -33,7 +33,7 @@ type options struct {
 	promURL, namespaces, kubeconfig, kubectx string
 	output, verdicts                         string
 	window, timeout                          time.Duration
-	top                                      int
+	top, promConcurrency                     int
 	bySavings, all, explain, demo, redact    bool
 	showVersion                              bool
 	nodeWatts                                float64
@@ -62,6 +62,7 @@ func defineFlags(fs *flag.FlagSet) *options {
 	fs.BoolVar(&o.explain, "explain", false, "after the tables, print the sentence behind every evidence code. The tables say what was measured; this says what it means and what it does not rule out.")
 	fs.BoolVar(&o.demo, "demo", false, "report on simulated workloads instead of a cluster, so the output can be seen without Kubernetes or Prometheus")
 	fs.DurationVar(&o.timeout, "timeout", 10*time.Minute, "give up after this long. A cluster-wide run on a large cluster is mostly waiting for the API server and Prometheus")
+	fs.IntVar(&o.promConcurrency, "prom-concurrency", metrics.DefaultConcurrency, "how many Prometheus queries to run at once. Every query is evaluated at the same instant, so the report is the same at any setting; 1 runs them one after another")
 	fs.BoolVar(&o.redact, "redact", false, "replace namespace, workload, container and node names with stable hashes, so a report can be sent to someone who should not see them. The hash is stable, not secret: a guessed name can be confirmed")
 	fs.BoolVar(&o.showVersion, "version", false, "print the version and exit")
 	// -n is what people actually type, and kubectl has trained them to.
@@ -125,6 +126,9 @@ func run() error {
 	}
 	if err := checkFactors(sub, o.nodeWatts, set); err != nil {
 		return err
+	}
+	if o.promConcurrency < 1 {
+		return fmt.Errorf("--prom-concurrency must be at least 1")
 	}
 	if o.gridIntensity != "" {
 		if o.grid, o.gridSource, err = report.ParseGrid(o.gridIntensity); err != nil {
@@ -213,6 +217,9 @@ func runCluster(sub string, o *options, namespaces []string) error {
 	src, err := buildSource(ctx, kc, o.promURL, o.redact)
 	if err != nil {
 		return fail(err)
+	}
+	if prom, ok := src.(*metrics.Prom); ok {
+		prom.Concurrency, prom.Progress = o.promConcurrency, queryProgress
 	}
 	window, windowNote := resolveWindow(src, namespaces, o.window)
 
@@ -555,6 +562,7 @@ func emit(r *report.Report, format string, verbose bool) error {
 func buildSource(ctx context.Context, kc *discover.Client, promURL string, redact bool) (metrics.Source, error) {
 	if promURL != "" {
 		prom := metrics.NewProm(promURL)
+		prom.Ctx = ctx
 		if redact {
 			prom.ScrubErrors(report.Scrubber())
 		}
@@ -575,6 +583,7 @@ func buildSource(ctx context.Context, kc *discover.Client, promURL string, redac
 				"  or set TARE_PROMETHEUS in the environment.")
 	}
 
+	prom.Ctx = ctx
 	if redact {
 		prom.ScrubErrors(report.Scrubber(c.Namespace, c.Service))
 	}

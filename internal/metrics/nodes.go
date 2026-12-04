@@ -45,6 +45,11 @@ func (p *Prom) ObserveNodes(ips []string, window time.Duration) (map[string]Node
 		want[ip] = true
 	}
 
+	jobs := make([]job, len(queries))
+	for i, q := range queries {
+		jobs[i] = instantJob(string(SigNodeUtil), q.expr)
+	}
+	defer p.prefetch(jobs...)()
 	for i, q := range queries {
 		samples, err := p.query(q.expr)
 		// Health is appended rather than reset: Observe owns the slice and has

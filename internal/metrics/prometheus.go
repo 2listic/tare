@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,6 +30,19 @@ type Prom struct {
 	// placement is each container's node, for the node half of the CPU wait
 	// rule; see SetPlacement.
 	placement map[Key]Placement
+
+	// Concurrency is how many queries are in flight at once; 0 means
+	// DefaultConcurrency, and 1 sends them one after another. See parallel.go.
+	Concurrency int
+	// Now is the evaluation time of every instant query, pinned on the first
+	// query when left zero, so that queries sent minutes apart describe the
+	// same window.
+	Now time.Time
+	// Progress, when set, is told about each prefetched query as it finishes.
+	Progress func(done, total int, name string, took time.Duration)
+
+	mu      sync.Mutex
+	pending map[fetchKey]*call
 }
 
 // New builds a source over any transport.
@@ -71,7 +85,14 @@ func (p *Prom) ctx() context.Context {
 }
 
 func (p *Prom) query(expr string) ([]sample, error) {
-	body, err := p.transport.Get(p.ctx(), "/api/v1/query", url.Values{"query": {expr}})
+	if c := p.prefetched(fetchKey{expr: expr}); c != nil {
+		return c.samples, c.err
+	}
+	return p.instantQuery(p.ctx(), expr)
+}
+
+func (p *Prom) instantQuery(ctx context.Context, expr string) ([]sample, error) {
+	body, err := p.transport.Get(ctx, "/api/v1/query", url.Values{"query": {expr}, "time": {p.evalTime()}})
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +148,9 @@ func (p *Prom) Observe(namespaces []string, window time.Duration) (map[Key]*Obse
 	out := map[Key]*Observation{}
 	p.health = p.health[:0]
 
-	for _, q := range append(observeQueries(selector(namespaces), window), restartQueries(selector(namespaces), window)...) {
+	queries := append(observeQueries(selector(namespaces), window), restartQueries(selector(namespaces), window)...)
+	defer p.prefetch(instantJobs(queries, func(q observeQuery) (string, string) { return string(q.signal), q.expr })...)()
+	for _, q := range queries {
 		samples, err := p.query(q.expr)
 		p.health = append(p.health, SignalHealth{
 			Signal: q.signal, Query: q.expr, Err: err,
@@ -155,7 +178,7 @@ func (p *Prom) Observe(namespaces []string, window time.Duration) (map[Key]*Obse
 	}
 	p.flagDeadPressure(out)
 	p.observeCPUWait(out, selector(namespaces), window)
-	dropStartupTrends(out, window, time.Now())
+	dropStartupTrends(out, window, p.now())
 	dropHalfTrends(out)
 	p.attribute(namespaces, window, out)
 	p.placeRestarts(namespaces, window, out)
@@ -175,6 +198,9 @@ func (p *Prom) attribute(namespaces []string, window time.Duration, out map[Key]
 	// decides which workload it was.
 	expr := fmt.Sprintf(`max by (namespace,pod,owner_kind,owner_name) (max_over_time(kube_pod_owner{%s}[%s]))`,
 		strings.TrimPrefix(ns+`,owner_is_controller!="false"`, ","), w)
+	setsExpr := fmt.Sprintf(
+		`max by (namespace,replicaset,owner_kind,owner_name) (max_over_time(kube_replicaset_owner{%s}[%s]))`, ns, w)
+	defer p.prefetch(instantJob(string(SigOwner), expr), instantJob(string(SigOwner), setsExpr))()
 	pods, err := p.query(expr)
 	h := SignalHealth{Signal: SigOwner, Query: expr, Err: err, Series: len(pods)}
 	if err != nil || len(pods) == 0 {
@@ -184,8 +210,7 @@ func (p *Prom) attribute(namespaces []string, window time.Duration, out map[Key]
 	// A failure here leaves Deployment pods credited to their ReplicaSet,
 	// which matches no live workload, so they are dropped rather than
 	// misattributed.
-	sets, err := p.query(fmt.Sprintf(
-		`max by (namespace,replicaset,owner_kind,owner_name) (max_over_time(kube_replicaset_owner{%s}[%s]))`, ns, w))
+	sets, err := p.query(setsExpr)
 	if err != nil {
 		h.Err = err
 	}
