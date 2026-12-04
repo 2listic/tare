@@ -10,9 +10,10 @@ import (
 )
 
 // tuiDetail is what an expanded row shows: the container's resources and what
-// was measured against them, as aligned columns. The sentences behind the
-// codes are one key away ('e'), not deleted, because they carry what a number
-// cannot, such as what an idle verdict does not rule out.
+// was measured against them, as aligned columns. The codes follow it as
+// selectable tokens (codes.go), and the sentence behind each is one keystroke
+// or click away, not deleted, because it carries what a number cannot, such
+// as what an idle verdict does not rule out.
 func tuiDetail(f analyze.Finding) []string {
 	has := func(s metrics.Signal) bool { return f.Have[s] }
 	cpuUse := func(cores float64, s metrics.Signal) string {
@@ -73,16 +74,6 @@ func tuiDetail(f analyze.Finding) []string {
 		out = append(out, fmt.Sprintf("%-15s%s", "nodes", strings.Join(f.Nodes, " ")))
 	}
 
-	var codes []string
-	for _, r := range f.Reasons {
-		codes = append(codes, string(r.Code))
-	}
-	for _, c := range f.Ceilings {
-		codes = append(codes, render.CeilingCode(c)+":"+string(c.Kind))
-	}
-	if len(codes) > 0 {
-		out = append(out, fmt.Sprintf("%-15s%s", "codes", strings.Join(codes, " ")))
-	}
 	if len(f.Missing) > 0 {
 		out = append(out, fmt.Sprintf("%-15s%s", "not measured", strings.Join(render.MissingNames(f), " ")))
 	}
