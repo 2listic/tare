@@ -149,7 +149,8 @@ func (p *Prom) Observe(namespaces []string, window time.Duration) (map[Key]*Obse
 	p.health = p.health[:0]
 
 	queries := append(observeQueries(selector(namespaces), window), restartQueries(selector(namespaces), window)...)
-	defer p.prefetch(instantJobs(queries, func(q observeQuery) (string, string) { return string(q.signal), q.expr })...)()
+	defer p.prefetch(append(instantJobs(queries, func(q observeQuery) (string, string) { return string(q.signal), q.expr }),
+		instantJob(string(SigTermReason), termReasonQuery(selector(namespaces), window)))...)()
 	for _, q := range queries {
 		samples, err := p.query(q.expr)
 		p.health = append(p.health, SignalHealth{
@@ -176,6 +177,7 @@ func (p *Prom) Observe(namespaces []string, window time.Duration) (map[Key]*Obse
 			o.Mark(q.signal)
 		}
 	}
+	p.termReasons(selector(namespaces), window, out)
 	p.flagDeadPressure(out)
 	p.observeCPUWait(out, selector(namespaces), window)
 	dropStartupTrends(out, window, p.now())

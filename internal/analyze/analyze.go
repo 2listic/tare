@@ -87,6 +87,7 @@ func Run(containers []discover.Container, obs map[metrics.Key]*metrics.Observati
 func RunWithCluster(containers []discover.Container, obs map[metrics.Key]*metrics.Observation,
 	cl Cluster, window time.Duration, th Thresholds) []Finding {
 	groups := aggregate(containers, obs, cl.VMs, th)
+	markNodeEvents(groups, th)
 	out := make([]Finding, 0, len(groups))
 	for _, f := range groups {
 		sort.Strings(f.Nodes)
