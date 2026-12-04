@@ -37,6 +37,14 @@ func newFakeProm(respond func(expr string) (string, int)) *fakeProm {
 	return f
 }
 
+// queries is a copy of what was asked so far. A batch released early cancels
+// requests that may still reach the handler afterwards, so reads lock too.
+func (f *fakeProm) queries() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.seen...)
+}
+
 func vector(container string, value float64) string {
 	b, _ := json.Marshal(map[string]any{
 		"status": "success",
@@ -168,7 +176,7 @@ func TestNamespaceSelectorIsApplied(t *testing.T) {
 	defer f.Close()
 	NewProm(f.URL).Observe([]string{"alpha", "beta"}, 24*time.Hour)
 
-	for _, expr := range f.seen {
+	for _, expr := range f.queries() {
 		if agentWide(expr) {
 			continue
 		}
@@ -192,7 +200,7 @@ func TestQueriesAreWellFormed(t *testing.T) {
 	NewProm(f.URL).Observe(nil, 24*time.Hour)
 
 	var peak, p95 string
-	for _, raw := range containerQueries(f.seen) {
+	for _, raw := range containerQueries(f.queries()) {
 		e := unwrapReduce(t, raw)
 		if strings.HasPrefix(e, "max_over_time(rate(container_cpu_usage_seconds_total") {
 			peak = e
@@ -217,7 +225,7 @@ func TestQueriesAreWellFormed(t *testing.T) {
 	// mean and must span the whole window, because deciding saturation on a
 	// peak marks a container starved for one bad minute.
 	var psiPeak, psiAvg int
-	for _, raw := range containerQueries(f.seen) {
+	for _, raw := range containerQueries(f.queries()) {
 		e := unwrapReduce(t, raw)
 		if !strings.Contains(e, "container_pressure_cpu_waiting") {
 			continue
@@ -244,7 +252,7 @@ func TestQueriesAreWellFormed(t *testing.T) {
 			"The verdict rests on the sustained one; losing it silently returns "+
 			"saturation to being decided on a single worst bucket", psiPeak, psiAvg)
 	}
-	for _, e := range f.seen {
+	for _, e := range f.queries() {
 		if strings.Count(e, "{") != strings.Count(e, "}") {
 			t.Errorf("unbalanced braces in: %s", truncate(e))
 		}
@@ -289,11 +297,11 @@ func TestIncarnationsAreAggregated(t *testing.T) {
 	defer f.Close()
 	NewProm(f.URL).Observe(nil, 24*time.Hour)
 
-	if len(f.seen) == 0 {
+	if len(f.queries()) == 0 {
 		t.Fatal("no queries were sent")
 	}
 	var summed int
-	for _, e := range containerQueries(f.seen) {
+	for _, e := range containerQueries(f.queries()) {
 		unwrapReduce(t, e)
 		if strings.HasPrefix(e, "sum by (namespace,pod,container) (count_over_time(container_memory_working_set_bytes") {
 			summed++
@@ -349,7 +357,7 @@ func TestAvailableWindowProbesEachWindowOnce(t *testing.T) {
 		t.Fatalf("AvailableWindow = %v, %v; want 72h", got, err)
 	}
 	probed := map[string]int{}
-	for _, q := range f.seen {
+	for _, q := range f.queries() {
 		probed[q]++
 		if probed[q] > 1 {
 			t.Errorf("probed twice: %s", q)

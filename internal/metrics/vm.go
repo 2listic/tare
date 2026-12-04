@@ -257,7 +257,9 @@ func vmQueries(namespaces []string, window time.Duration) []vmQuery {
 // findings sized from cAdvisor alone, with the gap stated.
 func (p *Prom) ObserveVMs(namespaces []string, window time.Duration) (map[VMKey]*VMObservation, error) {
 	out := map[VMKey]*VMObservation{}
-	for _, q := range vmQueries(namespaces, window) {
+	queries := vmQueries(namespaces, window)
+	defer p.prefetch(instantJobs(queries, func(q vmQuery) (string, string) { return string(q.signal), q.expr })...)()
+	for _, q := range queries {
 		samples, err := p.query(q.expr)
 		p.health = append(p.health, SignalHealth{Signal: q.signal, Query: q.expr, Err: err, Series: len(samples)})
 		if err != nil {

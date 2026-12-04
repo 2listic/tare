@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -400,6 +401,7 @@ func (p *Prom) agentSelfChecks(window time.Duration) ([]AgentNode, error) {
 			w, agentUnattributedMax, w),
 			fmt.Sprintf("more than %.0f%% of exit records placed in no container", agentUnattributedMax*100)},
 	}
+	defer p.prefetch(instantJobs(checks, func(c struct{ expr, problem string }) (string, string) { return "cpu-wait self-check", c.expr })...)()
 	byInstance := map[string]*AgentNode{}
 	for _, c := range checks {
 		samples, err := p.query(c.expr)
@@ -472,7 +474,9 @@ func (p *Prom) observeCPUWait(out map[Key]*Observation, sel string, window time.
 	}
 
 	got := map[Key]*CPUWait{}
-	for _, q := range cpuWaitQueries(sel, agentSel, window) {
+	qs := cpuWaitQueries(sel, agentSel, window)
+	defer p.prefetch(instantJobs(qs, func(q cpuWaitQuery) (string, string) { return string(SigCPUWait), q.expr })...)()
+	for _, q := range qs {
 		samples, err := p.query(q.expr)
 		p.health = append(p.health, SignalHealth{Signal: SigCPUWait, Query: q.expr, Err: err, Series: len(samples)})
 		if err != nil {
@@ -492,9 +496,10 @@ func (p *Prom) observeCPUWait(out map[Key]*Observation, sel string, window time.
 		}
 	}
 
-	end := time.Now().Truncate(cpuWaitStep)
+	end := p.now().Truncate(cpuWaitStep)
 	start := end.Add(-window)
 	expr := stalledCandidatesExpr(sel, agentSel)
+	defer p.prefetch(p.cpuWaitRangeJobs(expr, sel, agentSel, start, end)...)()
 	candidates, err := p.queryRangeByKey(expr, start, end, cpuWaitStep)
 	// A healthy cluster has no candidates at all, which is an answer, not an
 	// absent signal: the series that counts here is the stretch count above.
@@ -598,9 +603,7 @@ func (p *Prom) nodeStates(sel, agentSel string, start, end time.Time) nodeContex
 		return out
 	}
 	nc.queue, nc.busy, nc.minutes = byIP(nodeQueueExpr), byIP(nodeBusyExpr), byIP(nodeMinutesExpr)
-	wait, _, _ := cpuWaitExprs(sel, agentSel)
-	waited, err := p.queryRangeByKey(fmt.Sprintf(`max by (namespace,pod,container) (%s >= %g)`, wait, slowdownIdleFloor),
-		start, end, cpuWaitStep)
+	waited, err := p.queryRangeByKey(waitedExpr(sel, agentSel), start, end, cpuWaitStep)
 	if err == nil {
 		nc.waited = map[Key]map[int64]bool{}
 		for k, pts := range waited {
@@ -611,6 +614,12 @@ func (p *Prom) nodeStates(sel, agentSel string, start, end time.Time) nodeContex
 		}
 	}
 	return nc
+}
+
+// waitedExpr is the stretches each container waited at least the idle floor.
+func waitedExpr(sel, agentSel string) string {
+	wait, _, _ := cpuWaitExprs(sel, agentSel)
+	return fmt.Sprintf(`max by (namespace,pod,container) (%s >= %g)`, wait, slowdownIdleFloor)
 }
 
 // of returns the state of a container's node at each stretch end.
@@ -695,11 +704,19 @@ type rangeSeries struct {
 // queryRangeSeries runs a range query and returns every series with its points in
 // time order.
 func (p *Prom) queryRangeSeries(expr string, start, end time.Time, step time.Duration) ([]rangeSeries, error) {
-	body, err := p.transport.Get(p.ctx(), "/api/v1/query_range", url.Values{
-		"query": {expr},
-		"start": {strconv.FormatInt(start.Unix(), 10)},
-		"end":   {strconv.FormatInt(end.Unix(), 10)},
-		"step":  {strconv.FormatInt(int64(step/time.Second), 10)},
+	k := fetchKey{expr: expr, start: start.Unix(), end: end.Unix(), step: step}
+	if c := p.prefetched(k); c != nil {
+		return c.series, c.err
+	}
+	return p.rangeQuery(p.ctx(), k)
+}
+
+func (p *Prom) rangeQuery(ctx context.Context, k fetchKey) ([]rangeSeries, error) {
+	body, err := p.transport.Get(ctx, "/api/v1/query_range", url.Values{
+		"query": {k.expr},
+		"start": {strconv.FormatInt(k.start, 10)},
+		"end":   {strconv.FormatInt(k.end, 10)},
+		"step":  {strconv.FormatInt(int64(k.step/time.Second), 10)},
 	})
 	if err != nil {
 		return nil, err
