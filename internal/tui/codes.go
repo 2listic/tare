@@ -93,11 +93,10 @@ const (
 	codesLabel  = 15 // "codes" padded the way the other detail labels are
 )
 
-// codeLines lays out the codes of one row and, when one is open, its
-// explanation. The codes wrap inside the detail column instead of being
+// codeLines lays out the codes of one row. The codes wrap inside the detail column instead of being
 // clipped, so every code on the row can be reached. Each returned line comes
 // with the screen columns of the codes on it.
-func codeLines(toks []codeToken, width, focus int, open bool) ([]string, [][]codeSpan) {
+func codeLines(toks []codeToken, width, focus int) ([]string, [][]codeSpan) {
 	if len(toks) == 0 {
 		return nil, nil
 	}
@@ -144,14 +143,21 @@ func codeLines(toks []codeToken, width, focus int, open bool) ([]string, [][]cod
 		}
 		lines, spans = append(lines, b.String()), append(spans, sp)
 	}
-
-	if open && focus >= 0 && focus < len(toks) {
-		for _, l := range explainLines(toks[focus], width-7) {
-			lines = append(lines, ansiDim+strings.Repeat(" ", codesIndent)+l+ansiReset)
-			spans = append(spans, nil)
-		}
-	}
 	return lines, spans
+}
+
+// explanation is the open code's sentence, dimmed and indented like the
+// detail. It is drawn under the plots, so a long or short sentence never
+// moves them.
+func explanation(toks []codeToken, width, focus int) []string {
+	if focus < 0 || focus >= len(toks) {
+		return nil
+	}
+	var out []string
+	for _, l := range explainLines(toks[focus], width-7) {
+		out = append(out, ansiDim+strings.Repeat(" ", codesIndent)+l+ansiReset)
+	}
+	return out
 }
 
 // explainLines is one code's explanation as --explain prints it, the code and

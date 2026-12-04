@@ -205,20 +205,23 @@ func (m *tuiModel) lines(width, height int) []string {
 			flat = append(flat, line{"      " + render.Clip(d, width-7), -1, vi, nil})
 		}
 		code, open := m.focusOn(ri, vis)
-		cl, cs := codeLines(m.rows[ri].codes, width, code, open)
+		cl, cs := codeLines(m.rows[ri].codes, width, code)
 		for i := range cl {
 			for _, s := range cs[i] {
 				if s.code == code {
 					focusAt = len(flat)
 				}
 			}
-			if open && cs[i] == nil {
-				focusAt = len(flat)
-			}
 			flat = append(flat, line{cl[i], -1, vi, cs[i]})
 		}
 		for _, d := range m.plotLines(ri, width-13) {
 			flat = append(flat, line{"      " + render.Clip(d, width-7), -1, vi, nil})
+		}
+		if open {
+			for _, l := range explanation(m.rows[ri].codes, width, code) {
+				focusAt = len(flat)
+				flat = append(flat, line{l, -1, vi, nil})
+			}
 		}
 	}
 
