@@ -77,14 +77,22 @@ type Pod struct {
 // pdbs may be nil. When supplied, a pod covered by a budget that allows no
 // disruption is pinned: a node it sits on cannot be drained, so counting that
 // node as removable would promise a consolidation the cluster will refuse.
+//
+// With ReusePodList, after a cluster-wide Containers, the list it made is
+// used rather than asked again: the same request, answered once (issue #19).
 func (c *Client) Pods(ctx context.Context, namespaces []string, pdbs []PDB) ([]Pod, error) {
 	targets := scopeOf(namespaces)
 	idx := c.index(namespaces)
 	var out []Pod
 	for _, ns := range targets {
-		list, err := c.cs.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
-		if err != nil {
-			return nil, fmt.Errorf("listing pods in %s: %w", describeScope(ns), err)
+		c.mu.Lock()
+		list := c.allPods
+		c.mu.Unlock()
+		if ns != metav1.NamespaceAll || list == nil {
+			var err error
+			if list, err = c.cs.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{}); err != nil {
+				return nil, fmt.Errorf("listing pods in %s: %w", describeScope(ns), err)
+			}
 		}
 		for i := range list.Items {
 			p := &list.Items[i]

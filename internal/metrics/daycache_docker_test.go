@@ -62,6 +62,14 @@ func TestDayCacheAgainstRealPrometheus(t *testing.T) {
 						t.Errorf("%s at %s: health differs", pass, time.UnixMilli(end).UTC())
 					}
 				}
+				// The cache was used: one file per final day of each of
+				// Observe's nine shardable queries.
+				if n := len(cacheFiles(t, dir)); n != 9*len(dayShards(end, 7*24*time.Hour))-9*2+9*boolInt(end%dayMs == 0) {
+					t.Errorf("at %s: %d cache files", time.UnixMilli(end).UTC(), n)
+				}
+				if end == dataEnd-3*3600_000+123 {
+					t.Logf("observations: %s", dumpObs(want))
+				}
 			}
 		})
 	}
@@ -182,4 +190,11 @@ func startPrometheus(t *testing.T, version, data string) string {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

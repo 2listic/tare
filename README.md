@@ -84,6 +84,11 @@ evidence codes are a stable API.
 `--prom-concurrency N` (default 6) runs that many Prometheus queries at once,
 all evaluated at the same instant, so the report does not depend on it (`1` runs
 them one after another);
+whole past days of the max and min queries are cached under your user cache
+directory (`~/.cache/tare/` on Linux), keyed by endpoint, query and day, so a
+repeat run asks Prometheus only for the newest day and the window's partial
+first day, with the same answers; `--refresh` ignores the cache and rewrites it,
+`--no-cache` neither reads nor writes it;
 `--node-watts` and `--grid-intensity` add an energy/CO2 estimate to `-o wide`.
 
 ## Permissions

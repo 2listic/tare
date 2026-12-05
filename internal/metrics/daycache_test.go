@@ -139,7 +139,7 @@ func TestShardableQueries(t *testing.T) {
 		false, // memory trend, early hour
 		false, // limit trend, early hour
 	})
-	check("cpu-wait", exprs(cpuWaitQueries(sel, "", w)), []bool{false, false, false, false, true, true})
+	check("cpu-wait", exprs(cpuWaitQueries(sel, "", w)), []bool{false, false, false, false, false, true}) // first: max by of min_over_time
 	var vms []string
 	for _, q := range vmQueries([]string{"ns"}, w) {
 		vms = append(vms, q.expr)
@@ -473,7 +473,7 @@ func TestCacheGivesIdenticalResults(t *testing.T) {
 			dir := t.TempDir()
 			p0, f0, obs0, nodes0, vms0, err0 := observeCached(t, respond, nil, window)
 			for _, pass := range []string{"cold", "warm"} {
-				p, f, obs, nodes, vms, err := observeCached(t, respond, &DayCache{Dir: dir}, window)
+				p, f, obs, nodes, vms, err := observeCached(t, respond, &DayCache{Dir: dir, Endpoint: "fake"}, window)
 				if (err0 == nil) != (err == nil) || (err0 != nil && err0.Error() != err.Error()) {
 					t.Fatalf("%s: errors differ: %v / %v", pass, err0, err)
 				}
@@ -543,7 +543,7 @@ func TestCacheRobustness(t *testing.T) {
 	_, _, want, _, _, _ := observeCached(t, respond, nil, window)
 
 	dir := t.TempDir()
-	_, f, _, _, _, _ := observeCached(t, respond, &DayCache{Dir: dir}, window)
+	_, f, _, _, _, _ := observeCached(t, respond, &DayCache{Dir: dir, Endpoint: "fake"}, window)
 	cold := dayQueries(f)
 	files := cacheFiles(t, dir)
 	if cold == 0 || len(files) != cold {
@@ -556,19 +556,19 @@ func TestCacheRobustness(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_, f, got, _, _, err := observeCached(t, respond, &DayCache{Dir: dir}, window)
+	_, f, got, _, _, err := observeCached(t, respond, &DayCache{Dir: dir, Endpoint: "fake"}, window)
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("corrupt cache changed the answer: %v %s", err, dumpObs(got))
 	}
 	if n := dayQueries(f); n != cold {
 		t.Errorf("corrupt entries: %d day queries, want all %d fetched again", n, cold)
 	}
-	_, f, _, _, _, _ = observeCached(t, respond, &DayCache{Dir: dir}, window)
+	_, f, _, _, _, _ = observeCached(t, respond, &DayCache{Dir: dir, Endpoint: "fake"}, window)
 	if n := dayQueries(f); n != 0 {
 		t.Errorf("the corrupt entries were not rewritten: %d day queries on the next run", n)
 	}
 
-	_, f, got, _, _, _ = observeCached(t, respond, &DayCache{Dir: dir, Refresh: true}, window)
+	_, f, got, _, _, _ = observeCached(t, respond, &DayCache{Dir: dir, Endpoint: "fake", Refresh: true}, window)
 	if n := dayQueries(f); n != cold || !reflect.DeepEqual(got, want) {
 		t.Errorf("refresh: %d day queries, want %d", n, cold)
 	}

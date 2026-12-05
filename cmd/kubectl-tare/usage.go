@@ -62,7 +62,7 @@ Flags:
 var scopeFlags = []string{"namespace", "n", "all-namespaces", "window", "prometheus", "kubeconfig", "context", "timeout"}
 
 var usageFlags = map[string][]string{
-	"diff":  append([]string{"repo", "write", "kustomize", "pr-body", "verdict", "top", "prom-concurrency"}, scopeFlags...),
+	"diff":  append([]string{"repo", "write", "kustomize", "pr-body", "verdict", "top", "prom-concurrency", "refresh", "no-cache"}, scopeFlags...),
 	"check": scopeFlags,
 }
 

@@ -30,8 +30,8 @@ const DefaultConcurrency = 6
 // The answers are the same as a sequential run's because every request of a
 // run is evaluated at one pinned time (Prom.Now) and a request's answer does
 // not depend on when it was sent. A batch lives only as long as the function
-// that started it: release forgets every answer. Nothing is cached across
-// calls or runs.
+// that started it: release forgets every answer. Across runs, only the final
+// days of the queries daycache.go can merge exactly are kept, on disk.
 
 // job is one request of a batch: an instant query, or a range query when step
 // is set. The key is what query and queryRangeSeries look the answer up by.
@@ -93,6 +93,13 @@ func (p *Prom) evalTime() string {
 	return strconv.FormatFloat(float64(p.now().UnixMilli())/1000, 'f', 3, 64)
 }
 
+// task is one request a worker sends. A job is one task, or one per piece
+// when the per-day cache cuts it (see daycache.go).
+type task struct {
+	name string
+	run  func(ctx context.Context)
+}
+
 // prefetch starts every job on at most p.concurrency() workers, in list order,
 // and returns release, which must be called when the caller is done with the
 // answers: it stops whatever has not started, cancels what is in flight, and
@@ -123,7 +130,27 @@ func (p *Prom) prefetch(jobs ...job) (release func()) {
 	}
 	p.mu.Unlock()
 
-	total := len(owned)
+	var tasks []task
+	for i, j := range owned {
+		c := calls[i]
+		if j.key.step != 0 {
+			tasks = append(tasks, task{j.name, func(ctx context.Context) {
+				c.series, c.err = p.rangeQuery(ctx, j.key)
+				close(c.done)
+			}})
+			continue
+		}
+		if pl, ok := p.planShards(j.key.expr); ok {
+			tasks = append(tasks, p.shardTasks(j.name, j.key.expr, pl, c)...)
+			continue
+		}
+		tasks = append(tasks, task{j.name, func(ctx context.Context) {
+			c.samples, c.err = p.instantQuery(ctx, j.key.expr)
+			close(c.done)
+		}})
+	}
+
+	total := len(tasks)
 	for range min(p.concurrency(), total) {
 		wg.Add(1)
 		go func() {
@@ -138,19 +165,15 @@ func (p *Prom) prefetch(jobs ...job) (release func()) {
 				}
 				// Once released, what is left fails at once on the cancelled
 				// context, and nobody reads it. A run past its deadline gets
-				// the same error the direct request would have.
-				j, c := owned[i], calls[i]
+				// the same error the direct request would have. Every task
+				// runs, so every call is closed.
+				t := tasks[i]
 				began := time.Now()
-				if j.key.step == 0 {
-					c.samples, c.err = p.instantQuery(ctx, j.key.expr)
-				} else {
-					c.series, c.err = p.rangeQuery(ctx, j.key)
-				}
-				close(c.done)
+				t.run(ctx)
 				if p.Progress != nil && ctx.Err() == nil {
 					mu.Lock()
 					done++
-					p.Progress(done, total, j.name, time.Since(began))
+					p.Progress(done, total, t.name, time.Since(began))
 					mu.Unlock()
 				}
 			}

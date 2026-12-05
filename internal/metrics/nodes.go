@@ -19,25 +19,7 @@ func (p *Prom) ObserveNodes(ips []string, window time.Duration) (map[string]Node
 	if len(ips) == 0 {
 		return map[string]NodeObservation{}, nil
 	}
-	w := durationString(window)
-	const step = "5m"
-
-	// util is the instantaneous utilisation fraction per node-exporter target.
-	util := fmt.Sprintf(
-		`(sum by (instance) (rate(node_cpu_seconds_total{mode!="idle"}[%s])) / count by (instance) (node_cpu_seconds_total{mode="idle"}))`,
-		step)
-
-	queries := []struct {
-		expr   string
-		assign func(*NodeObservation, float64)
-	}{
-		{fmt.Sprintf(`quantile_over_time(0.95, %s[%s:%s])`, util, w, step),
-			func(n *NodeObservation, v float64) { n.CPUUtilP95 = v }},
-		{fmt.Sprintf(`avg_over_time(%s[%s:%s])`, util, w, step),
-			func(n *NodeObservation, v float64) { n.CPUUtilMean = v }},
-		{fmt.Sprintf(`count_over_time(node_cpu_seconds_total{mode="idle",cpu="0"}[%s])`, w),
-			func(n *NodeObservation, v float64) { n.Samples = int(v) }},
-	}
+	queries := nodeQueries(window)
 
 	out := map[string]NodeObservation{}
 	want := map[string]bool{}
@@ -77,6 +59,33 @@ func (p *Prom) ObserveNodes(ips []string, window time.Duration) (map[string]Node
 		}
 	}
 	return out, nil
+}
+
+// nodeQuery is one expression of the node set and where its value goes.
+type nodeQuery struct {
+	expr   string
+	assign func(*NodeObservation, float64)
+}
+
+// nodeQueries builds the node set. It depends on the window only: the
+// addresses filter the answers, not the queries.
+func nodeQueries(window time.Duration) []nodeQuery {
+	w := durationString(window)
+	const step = "5m"
+
+	// util is the instantaneous utilisation fraction per node-exporter target.
+	util := fmt.Sprintf(
+		`(sum by (instance) (rate(node_cpu_seconds_total{mode!="idle"}[%s])) / count by (instance) (node_cpu_seconds_total{mode="idle"}))`,
+		step)
+
+	return []nodeQuery{
+		{fmt.Sprintf(`quantile_over_time(0.95, %s[%s:%s])`, util, w, step),
+			func(n *NodeObservation, v float64) { n.CPUUtilP95 = v }},
+		{fmt.Sprintf(`avg_over_time(%s[%s:%s])`, util, w, step),
+			func(n *NodeObservation, v float64) { n.CPUUtilMean = v }},
+		{fmt.Sprintf(`count_over_time(node_cpu_seconds_total{mode="idle",cpu="0"}[%s])`, w),
+			func(n *NodeObservation, v float64) { n.Samples = int(v) }},
+	}
 }
 
 // ipOf strips the port from node-exporter's `instance` label.

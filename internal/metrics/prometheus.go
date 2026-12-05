@@ -41,6 +41,10 @@ type Prom struct {
 	// Progress, when set, is told about each prefetched query as it finishes.
 	Progress func(done, total int, name string, took time.Duration)
 
+	// Cache, when set, answers the queries that merge exactly from per-day
+	// pieces, keeping the final days on disk; see daycache.go.
+	Cache *DayCache
+
 	mu      sync.Mutex
 	pending map[fetchKey]*call
 }
@@ -85,14 +89,47 @@ func (p *Prom) ctx() context.Context {
 }
 
 func (p *Prom) query(expr string) ([]sample, error) {
-	if c := p.prefetched(fetchKey{expr: expr}); c != nil {
+	k := fetchKey{expr: expr}
+	if c := p.prefetched(k); c != nil {
+		return c.samples, c.err
+	}
+	if _, ok := p.planShards(expr); ok {
+		// A batch of one, so the pieces go out in parallel and are cached.
+		defer p.prefetch(instantJob("query", expr))()
+		c := p.prefetched(k)
 		return c.samples, c.err
 	}
 	return p.instantQuery(p.ctx(), expr)
 }
 
+// instantQuery asks expr at the run's evaluation time, the whole window at
+// once.
 func (p *Prom) instantQuery(ctx context.Context, expr string) ([]sample, error) {
-	body, err := p.transport.Get(ctx, "/api/v1/query", url.Values{"query": {expr}, "time": {p.evalTime()}})
+	raw, err := p.instantRaw(ctx, expr, p.evalTime())
+	if err != nil {
+		return nil, err
+	}
+	return measured(raw), nil
+}
+
+// measured drops what is not a measurement. NaN and ±Inf are not: an Inf
+// that got through became a 9223372036854775807m CPU request in a runnable
+// patch.
+func measured(raw []sample) []sample {
+	out := make([]sample, 0, len(raw))
+	for _, s := range raw {
+		if math.IsNaN(s.value) || math.IsInf(s.value, 0) {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// instantRaw asks expr at time at and returns every value as sent, NaN and
+// ±Inf included: a piece of a window is merged before it is filtered.
+func (p *Prom) instantRaw(ctx context.Context, expr, at string) ([]sample, error) {
+	body, err := p.transport.Get(ctx, "/api/v1/query", url.Values{"query": {expr}, "time": {at}})
 	if err != nil {
 		return nil, err
 	}
@@ -115,9 +152,7 @@ func (p *Prom) instantQuery(ctx context.Context, expr string) ([]sample, error) 
 			continue
 		}
 		v, err := strconv.ParseFloat(s, 64)
-		// NaN and ±Inf are not measurements. An Inf that got through became
-		// a 9223372036854775807m CPU request in a runnable patch.
-		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		if err != nil {
 			continue
 		}
 		out = append(out, sample{labels: r.Metric, value: v})
@@ -194,14 +229,7 @@ func (p *Prom) Observe(namespaces []string, window time.Duration) (map[Key]*Obse
 // measured from its live pods only, which is what tare did before, and the
 // gap is reported.
 func (p *Prom) attribute(namespaces []string, window time.Duration, out map[Key]*Observation) {
-	ns := nsSelector(namespaces)
-	w := durationString(window)
-	// A pod can list owners that are not its controller; only the controller
-	// decides which workload it was.
-	expr := fmt.Sprintf(`max by (namespace,pod,owner_kind,owner_name) (max_over_time(kube_pod_owner{%s}[%s]))`,
-		strings.TrimPrefix(ns+`,owner_is_controller!="false"`, ","), w)
-	setsExpr := fmt.Sprintf(
-		`max by (namespace,replicaset,owner_kind,owner_name) (max_over_time(kube_replicaset_owner{%s}[%s]))`, ns, w)
+	expr, setsExpr := attributeExprs(namespaces, window)
 	defer p.prefetch(instantJob(string(SigOwner), expr), instantJob(string(SigOwner), setsExpr))()
 	pods, err := p.query(expr)
 	h := SignalHealth{Signal: SigOwner, Query: expr, Err: err, Series: len(pods)}
@@ -242,6 +270,20 @@ func (p *Prom) attribute(namespaces []string, window time.Duration, out map[Key]
 	for k, o := range out {
 		o.Owner = owner[k.Namespace+"/"+k.Pod]
 	}
+}
+
+// attributeExprs are attribute's two queries: each pod's controller, and each
+// ReplicaSet's.
+func attributeExprs(namespaces []string, window time.Duration) (expr, setsExpr string) {
+	ns := nsSelector(namespaces)
+	w := durationString(window)
+	// A pod can list owners that are not its controller; only the controller
+	// decides which workload it was.
+	expr = fmt.Sprintf(`max by (namespace,pod,owner_kind,owner_name) (max_over_time(kube_pod_owner{%s}[%s]))`,
+		strings.TrimPrefix(ns+`,owner_is_controller!="false"`, ","), w)
+	setsExpr = fmt.Sprintf(
+		`max by (namespace,replicaset,owner_kind,owner_name) (max_over_time(kube_replicaset_owner{%s}[%s]))`, ns, w)
+	return expr, setsExpr
 }
 
 // nsSelector is selector without the container matchers, for kube-state-metrics

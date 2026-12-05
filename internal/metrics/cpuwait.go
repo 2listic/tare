@@ -391,8 +391,18 @@ type AgentNode struct {
 // does not know raises no error, it produces less wait, and less wait reads as
 // "not starved".
 func (p *Prom) agentSelfChecks(window time.Duration) ([]AgentNode, error) {
+	checks := agentSelfCheckQueries(window)
+	defer p.prefetch(instantJobs(checks, func(c selfCheck) (string, string) { return "cpu-wait self-check", c.expr })...)()
+	return failingAgents(checks, func(c selfCheck) ([]sample, error) { return p.query(c.expr) })
+}
+
+// selfCheck is one tare-agent self-check: a query that names the failing
+// agents, and what failing it means.
+type selfCheck struct{ expr, problem string }
+
+func agentSelfCheckQueries(window time.Duration) []selfCheck {
 	w := durationString(window)
-	checks := []struct{ expr, problem string }{
+	return []selfCheck{
 		{fmt.Sprintf(`sum by (instance) (increase(tare_agent_exits_layout_unknown_total[%s])) > 0`, w),
 			"exit records in a kernel layout it does not know"},
 		{fmt.Sprintf(`sum by (instance) (increase(tare_agent_netlink_drops_total[%s])) > 0`, w),
@@ -401,10 +411,14 @@ func (p *Prom) agentSelfChecks(window time.Duration) ([]AgentNode, error) {
 			w, agentUnattributedMax, w),
 			fmt.Sprintf("more than %.0f%% of exit records placed in no container", agentUnattributedMax*100)},
 	}
-	defer p.prefetch(instantJobs(checks, func(c struct{ expr, problem string }) (string, string) { return "cpu-wait self-check", c.expr })...)()
+}
+
+// failingAgents reads the self-checks' answers, in order, into the agents
+// that failed them; the first failed query is the error.
+func failingAgents(checks []selfCheck, answer func(selfCheck) ([]sample, error)) ([]AgentNode, error) {
 	byInstance := map[string]*AgentNode{}
 	for _, c := range checks {
-		samples, err := p.query(c.expr)
+		samples, err := answer(c)
 		if err != nil {
 			return nil, err
 		}

@@ -12,6 +12,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -110,6 +111,23 @@ type Client struct {
 	// to the cluster it was measured on. Empty when the config has none.
 	Context string
 
+	// Server is the API server's address, which names the cluster in tare's
+	// on-disk cache: a proxied Prometheus service is named the same in every
+	// cluster. Empty for a client built over a clientset.
+	Server string
+
+	// ReusePodList lets Pods use the cluster-wide pod list Containers already
+	// made, instead of asking the same LIST again minutes later. The report
+	// sets it; the answer is the cluster as of the first LIST.
+	ReusePodList bool
+
+	// mu guards what follows: the command reads independent things at once.
+	mu sync.Mutex
+
+	// allPods is the cluster-wide pod list Containers made, for Pods to use
+	// instead of asking the same LIST again; see Pods.
+	allPods *corev1.PodList
+
 	// idxs caches one workload index per namespace scope. Both the sizing pass
 	// and the packing replay need to know which controller owns a pod, and
 	// they run far apart; without this the second one repeats every List the
@@ -130,6 +148,8 @@ type Client struct {
 // warn records a read that failed without being fatal.
 func (c *Client) warn(format string, args ...any) {
 	w := fmt.Sprintf(format, args...)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.warnings = append(c.warnings, w)
 	for _, a := range args {
 		if err, ok := a.(error); ok && errors.IsForbidden(err) {
@@ -143,12 +163,18 @@ func (c *Client) warn(format string, args ...any) {
 
 // Denied reports whether a warning from Warnings was a refusal by the API
 // server rather than a read that failed.
-func (c *Client) Denied(warning string) bool { return c.denied[warning] }
+func (c *Client) Denied(warning string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.denied[warning]
+}
 
 // Warnings lists the non-fatal read failures of this run, usually RBAC. Each
 // one silently removes a finding from the report, so none of them is allowed
 // to stay inside this package.
 func (c *Client) Warnings() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	out := []string{}
 	seen := map[string]bool{}
 	for _, w := range c.warnings {
@@ -167,6 +193,8 @@ func (c *Client) Warnings() []string {
 // index returns the workload index for a namespace scope, building it once.
 func (c *Client) index(namespaces []string) *workloadIndex {
 	key := strings.Join(namespaces, ",")
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if x, ok := c.idxs[key]; ok {
 		return x
 	}
@@ -211,7 +239,7 @@ func NewClient(kubeconfig, context string) (*Client, error) {
 			context = raw.CurrentContext
 		}
 	}
-	return &Client{cs: cs, dyn: dyn, Context: context}, nil
+	return &Client{cs: cs, dyn: dyn, Context: context, Server: cfg.Host}, nil
 }
 
 // UserAgent identifies tare in API server audit logs. A cluster admin watching
@@ -252,6 +280,11 @@ func (c *Client) Containers(ctx context.Context, namespaces []string) ([]Contain
 		pods, err := c.cs.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("listing pods in %s: %w%s", describeScope(ns), err, podListHelp(ns, err))
+		}
+		if ns == metav1.NamespaceAll && c.ReusePodList {
+			c.mu.Lock()
+			c.allPods = pods
+			c.mu.Unlock()
 		}
 		for i := range pods.Items {
 			out = append(out, c.fromPod(ctx, idx, &pods.Items[i])...)
