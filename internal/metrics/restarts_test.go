@@ -32,14 +32,11 @@ func restartCluster(lastRestart float64, withCause bool) func(string) (string, i
 			if !withCause {
 				return emptyVector, 200
 			}
-			switch {
-			case strings.Contains(expr, `reason="Error"`):
-				return vector("app", lastRestart), 200
-			case strings.Contains(expr, `reason="OOMKilled"`):
-				return vector("app", lastRestart-86400), 200
-			}
-			// Never terminated this way: the fallback series reads zero.
-			return vector("app", 0), 200
+			// One series per reason the container reported, the last time it
+			// was 1; Completed was exported but never 1 in the window.
+			return reasonVector(map[string]float64{
+				"Error": lastRestart, "OOMKilled": lastRestart - 86400, "Completed": 0,
+			}), 200
 		case strings.Contains(expr, "kube_pod_container_status_last_terminated_exitcode"):
 			if !withCause {
 				return emptyVector, 200
@@ -120,6 +117,21 @@ func TestRestartQueriesAreWellFormed(t *testing.T) {
 			at++
 		case strings.Contains(e, "kube_pod_container_status_last_terminated_reason"):
 			reasons++
+			// Keyed by reason too: the reason is read from its label.
+			const by = "max by (namespace,pod,container,reason) ("
+			if !strings.HasPrefix(e, by) || !strings.HasSuffix(e, ")") {
+				t.Errorf("reason query not aggregated by container and reason: %s", e)
+			}
+			if !strings.Contains(e, `namespace=~"ns"`) || !strings.Contains(e, `container!=""`) {
+				t.Errorf("not scoped: %s", e)
+			}
+			if !strings.Contains(e, "[1d") {
+				t.Errorf("does not span the window: %s", e)
+			}
+			if e != termReasonQuery(selector([]string{"ns"}), 24*time.Hour) {
+				t.Errorf("reason query sent is not termReasonQuery: %s", e)
+			}
+			continue
 		case strings.Contains(e, "kube_pod_container_status_last_terminated_exitcode"):
 			exit++
 		case strings.Contains(e, "kube_pod_info"):
@@ -135,7 +147,92 @@ func TestRestartQueriesAreWellFormed(t *testing.T) {
 			t.Errorf("does not span the window: %s", e)
 		}
 	}
-	if at != 1 || reasons == 0 || exit != 1 {
-		t.Errorf("want one restart-time, at least one reason and one exit-code query; got %d, %d, %d", at, reasons, exit)
+	if at != 1 || reasons != 1 || exit != 1 {
+		t.Errorf("want one restart-time, one reason and one exit-code query; got %d, %d, %d", at, reasons, exit)
+	}
+}
+
+// reasonVector answers the reason query for container app of pod p-0: one
+// series per reason label, valued at the last time that reason was 1.
+func reasonVector(last map[string]float64) string {
+	var result []any
+	for r, v := range last {
+		result = append(result, map[string]any{
+			"metric": map[string]string{"namespace": "ns", "pod": "p-0", "container": "app", "reason": r},
+			"value":  []any{1700000000, formatFloat(v)},
+		})
+	}
+	b, _ := json.Marshal(map[string]any{"status": "success", "data": map[string]any{"resultType": "vector", "result": result}})
+	return string(b)
+}
+
+// reasonCluster is restartCluster with the reason query answered by reasons
+// and the exit code by exit.
+func reasonCluster(last map[string]float64, exit float64) func(string) (string, int) {
+	base := restartCluster(1699990000, true)
+	return func(expr string) (string, int) {
+		switch {
+		case strings.Contains(expr, "kube_pod_container_status_last_terminated_reason"):
+			return reasonVector(last), 200
+		case strings.Contains(expr, "kube_pod_container_status_last_terminated_exitcode"):
+			return vector("app", exit), 200
+		}
+		return base(expr)
+	}
+}
+
+// The reason is the label kube-state-metrics reports, not a bucket: Unknown
+// after a node restart and StartError after an init OOM must read
+// differently.
+func TestTerminationReasonIsTheRealLabel(t *testing.T) {
+	const last = 1699990000
+	for _, tc := range []struct {
+		name string
+		last map[string]float64
+		want string
+	}{
+		{"Unknown", map[string]float64{"Unknown": last}, "Unknown"},
+		{"ContainerStatusUnknown", map[string]float64{"ContainerStatusUnknown": last, "Error": last - 3600}, "ContainerStatusUnknown"},
+		{"StartError", map[string]float64{"StartError": last, "Completed": 0}, "StartError"},
+		{"ContainerCannotRun", map[string]float64{"ContainerCannotRun": last}, "ContainerCannotRun"},
+		{"the most recent wins", map[string]float64{"Unknown": last - 86400, "Error": last}, "Error"},
+		// Two reasons at one timestamp: the one that cannot rule memory
+		// out wins, so a node restart never hides an init failure.
+		{"a tie goes to the more conservative", map[string]float64{"Unknown": last, "StartError": last, "Error": last}, "StartError"},
+		{"a tie goes to OOMKilled first", map[string]float64{"OOMKilled": last, "StartError": last}, "OOMKilled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeProm(reasonCluster(tc.last, 255))
+			defer f.Close()
+			obs, err := NewProm(f.URL).Observe([]string{"ns"}, 7*24*time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			o := obs[Key{Namespace: "ns", Pod: "p-0", Container: "app"}]
+			if !o.Has(SigTermReason) || o.LastTermReason != tc.want {
+				t.Errorf("termination reason = %q (have %v), want %q", o.LastTermReason, o.Has(SigTermReason), tc.want)
+			}
+			if o.LastTermAt != last {
+				t.Errorf("termination time = %v, want %v", o.LastTermAt, float64(last))
+			}
+			if o.LastTermExitCode != 255 {
+				t.Errorf("exit code = %v, want 255", o.LastTermExitCode)
+			}
+		})
+	}
+}
+
+// A reason exported but never 1 in the window is measured and empty, never a
+// cause; so is a series without a reason label.
+func TestTerminationReasonNeverOneIsEmpty(t *testing.T) {
+	f := newFakeProm(reasonCluster(map[string]float64{"Completed": 0, "": 1699990000}, 1))
+	defer f.Close()
+	obs, err := NewProm(f.URL).Observe([]string{"ns"}, 7*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := obs[Key{Namespace: "ns", Pod: "p-0", Container: "app"}]
+	if o.LastTermReason != "" {
+		t.Errorf("termination reason = %q, want none", o.LastTermReason)
 	}
 }

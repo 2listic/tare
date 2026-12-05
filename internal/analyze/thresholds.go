@@ -99,6 +99,12 @@ type Thresholds struct {
 	// data's own clock, and whose cause is known not to be memory, is
 	// history rather than a crash loop, and the container is sized.
 	RestartQuiet time.Duration
+	// NodeEventWindow and NodeEventWorkloads: a restart with exit code 255
+	// and reason Unknown is a node or container-runtime restart when at
+	// least NodeEventWorkloads other workloads with a pod on the same node
+	// restarted last within NodeEventWindow of it (see churn.go).
+	NodeEventWindow    time.Duration
+	NodeEventWorkloads int
 	// IdleCPUMillicores: a container whose PEAK CPU across the whole window
 	// stays below this is doing no measurable work. The peak is the right
 	// statistic here and a percentile is not: a job that runs for ten minutes
@@ -207,6 +213,11 @@ func DefaultThresholds() Thresholds {
 		// Three days: longer than a weekend, so a crash loop on Friday is
 		// not set aside by Monday's run. Unswept.
 		RestartQuiet: 72 * time.Hour,
+		// A node or runtime restart kills every container on the node within
+		// a few minutes; two other workloads rule out one workload's own
+		// coincidence. Unswept.
+		NodeEventWindow:    10 * time.Minute,
+		NodeEventWorkloads: 2,
 
 		PlateauRatio: 0.90,
 		// 5m of CPU. A container genuinely serving traffic does not peak below

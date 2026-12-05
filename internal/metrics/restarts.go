@@ -19,29 +19,15 @@ import (
 // event and, on a kube-state-metrics too old to export the reason, no reason
 // either.
 
-// TermOther is the termination reason recorded for anything that is not
-// OOMKilled, Error or Completed: StartError and ContainerCannotRun, which is
-// how a kill during container init shows up, and whatever a runtime invents.
-const TermOther = "other"
-
-// termReasons are the termination reasons queried one by one, most
-// conservative first: when two report the same timestamp, the earlier wins.
-var termReasons = []string{"OOMKilled", TermOther, "Error", "Completed"}
-
 // restartQueries are the restart-detail queries, in the observeQuery shape and
 // already wrapped in their incarnation aggregate, for Observe to run after
-// observeQueries.
-//
-// The reason is one query per reason, each the last time that reason was
-// reported, because an observeQuery carries a value and not a label; the
-// assign keeps the most recent. Each falls back to zero for a container that
-// has a termination reason but never this one, so a cluster exporting the
-// metric does not read as half-exporting it.
+// observeQueries. The termination reason is not among them: an observeQuery
+// carries a value and not a label, and the reason is a label (see
+// termReasonQuery).
 func restartQueries(sel string, window time.Duration) []observeQuery {
 	w := durationString(window)
 	const step = "5m"
 	restarts := fmt.Sprintf("kube_pod_container_status_restarts_total{%s}", sel)
-	reason := fmt.Sprintf("kube_pod_container_status_last_terminated_reason{%s}", sel)
 
 	queries := []observeQuery{{
 		// When the restart count last rose: the last step whose five-minute
@@ -57,27 +43,68 @@ func restartQueries(sel string, window time.Duration) []observeQuery {
 		signal: SigExitCode,
 		assign: func(o *Observation, v float64) { o.LastTermExitCode = v },
 	}}
-	for _, r := range termReasons {
-		match := fmt.Sprintf(`reason="%s"`, r)
-		if r == TermOther {
-			match = fmt.Sprintf(`reason!~"%s"`, strings.Join(slices.DeleteFunc(slices.Clone(termReasons),
-				func(s string) bool { return s == TermOther }), "|"))
-		}
-		queries = append(queries, observeQuery{
-			expr: fmt.Sprintf(`max_over_time(timestamp(kube_pod_container_status_last_terminated_reason{%s,%s} == 1)[%s:%s]) or 0 * last_over_time(%s[%s])`,
-				sel, match, w, step, reason, w),
-			signal: SigTermReason,
-			assign: func(o *Observation, v float64) {
-				if v > o.LastTermAt {
-					o.LastTermAt, o.LastTermReason = v, r
-				}
-			},
-		})
-	}
 	for i := range queries {
 		queries[i].expr = fmt.Sprintf(`max by (namespace,pod,container) (%s)`, queries[i].expr)
 	}
 	return queries
+}
+
+// termReasonQuery is the last time each termination reason was reported, one
+// series per container and reason, keyed by the reason label itself: Unknown
+// after a node or runtime restart and StartError after an OOMKill during init
+// must read differently, and a fixed list of reasons queried one by one could
+// only lump them together. A reason exported but never 1 in the window falls
+// back to zero, so a cluster exporting the metric does not read as missing it.
+func termReasonQuery(sel string, window time.Duration) string {
+	w := durationString(window)
+	reason := fmt.Sprintf("kube_pod_container_status_last_terminated_reason{%s}", sel)
+	return fmt.Sprintf(`max by (namespace,pod,container,reason) (max_over_time(timestamp(%s == 1)[%s:5m]) or 0 * last_over_time(%s[%s]))`,
+		reason, w, reason, w)
+}
+
+// reasonRank orders termination reasons for a tie, most conservative first:
+// a memory kill, then anything that cannot rule memory out (StartError,
+// ContainerCannotRun, whatever a runtime invents), then a lost container
+// state, then an exit of the container's own.
+func reasonRank(r string) int {
+	switch r {
+	case "OOMKilled":
+		return 0
+	case "Unknown", "ContainerStatusUnknown":
+		return 2
+	case "Error":
+		return 3
+	case "Completed":
+		return 4
+	}
+	return 1
+}
+
+// termReasons sets LastTermReason and LastTermAt on every observed container
+// termReasonQuery answers for: the most recent reason, a tie going to the
+// most conservative one. A container whose reasons were never 1 in the
+// window is measured with no reason, which is unknown, never a cause.
+func (p *Prom) termReasons(sel string, window time.Duration, out map[Key]*Observation) {
+	expr := termReasonQuery(sel, window)
+	samples, err := p.query(expr)
+	p.health = append(p.health, SignalHealth{Signal: SigTermReason, Query: expr, Err: err, Series: len(samples)})
+	if err != nil {
+		return
+	}
+	for _, s := range samples {
+		o := out[keyOf(s.labels)]
+		if o == nil {
+			continue
+		}
+		o.Mark(SigTermReason)
+		r := s.labels["reason"]
+		if r == "" || s.value <= 0 || s.value < o.LastTermAt {
+			continue
+		}
+		if s.value > o.LastTermAt || o.LastTermReason == "" || reasonRank(r) < reasonRank(o.LastTermReason) {
+			o.LastTermAt, o.LastTermReason = s.value, r
+		}
+	}
 }
 
 // placeRestarts sets Node on every container that restarted, from

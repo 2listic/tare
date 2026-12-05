@@ -3,7 +3,9 @@ package analyze
 import (
 	"cmp"
 	"fmt"
+	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/2listic/tare/internal/metrics"
@@ -23,13 +25,24 @@ import (
 // kube-state-metrics no reason at all. A SIGKILL (137) without an OOM event
 // may be the kernel or a liveness probe, and tare cannot tell which. All of
 // those stay held.
+//
+// One unknown is resolved from other containers. Exit code 255 with reason
+// Unknown or ContainerStatusUnknown is what the kubelet reports when the node
+// or the container runtime restarted and the container's state was lost. That
+// alone is not enough: it is a node-event, and not memory, only when at least
+// NodeEventWorkloads OTHER workloads with a pod on the same node restarted
+// last within NodeEventWindow of it, which a container's own failure cannot
+// arrange. A StartError, a ContainerCannotRun, an OOMKilled, a missing reason
+// or an OOM event is never a node-event, however many workloads restarted
+// with it: an OOMKill during init must never be released.
 
 // Restart causes, as Finding.RestartCause carries them.
 const (
-	causeOOM      = "oom"       // OOMKilled, or an OOM event recorded
-	causeClean    = "clean"     // Completed with exit code 0
-	causeAppError = "app-error" // Error with a known exit code other than 137 or 128
-	causeUnknown  = "unknown"   // anything else, including a missing metric
+	causeOOM       = "oom"        // OOMKilled, or an OOM event recorded
+	causeClean     = "clean"      // Completed with exit code 0
+	causeAppError  = "app-error"  // Error with a known exit code other than 137 or 128
+	causeNodeEvent = "node-event" // exit 255, reason Unknown, and other workloads on its node restarted with it
+	causeUnknown   = "unknown"    // anything else, including a missing metric
 )
 
 // restartPod is one pod's restart detail.
@@ -41,6 +54,13 @@ type restartPod struct {
 	exitCode    float64
 	exitKnown   bool
 	oomEvents   bool
+	// workload is the pod's namespace and workload; cohort is how many other
+	// workloads with a pod on the same node restarted last within
+	// NodeEventWindow of it, and nodeEvent whether that is enough (see
+	// markNodeEvents).
+	workload  string
+	cohort    int
+	nodeEvent bool
 }
 
 // churnEvidence is every restarting pod of a workload, and the end of the
@@ -62,7 +82,7 @@ func foldRestart(f *Finding, o *metrics.Observation, pod, node string) {
 	if node == "" {
 		node = o.Node
 	}
-	rp := restartPod{pod: pod, node: node, restarts: o.Restarts, oomEvents: o.OOMEvents > 0}
+	rp := restartPod{pod: pod, node: node, restarts: o.Restarts, oomEvents: o.OOMEvents > 0, workload: f.Namespace + "/" + f.Workload}
 	if o.Has(metrics.SigRestartAt) && o.LastRestart > 0 {
 		rp.lastRestart = o.LastRestart
 		f.churn.end = max(f.churn.end, o.LastRestart)
@@ -84,8 +104,59 @@ func (rp restartPod) cause() string {
 		return causeClean
 	case rp.reason == "Error" && rp.exitKnown && rp.exitCode != 137 && rp.exitCode != 128:
 		return causeAppError
+	case rp.lostState() && rp.nodeEvent:
+		return causeNodeEvent
 	}
 	return causeUnknown
+}
+
+// lostState reports the kubelet's account of a container whose state was
+// lost when the node or the container runtime restarted: exit code 255 and
+// reason Unknown or ContainerStatusUnknown. Never StartError or
+// ContainerCannotRun, which is how an OOMKill during init shows up, and never
+// a missing reason.
+func (rp restartPod) lostState() bool {
+	return rp.exitKnown && rp.exitCode == 255 && (rp.reason == "Unknown" || rp.reason == "ContainerStatusUnknown")
+}
+
+// markNodeEvents counts, for every restarting pod of every finding, the other
+// workloads with a pod on the same node whose last restart is within
+// NodeEventWindow of its own. Replicas and other containers of the pod's own
+// workload do not count: a workload restarting together is its own doing. A
+// pod whose node is unknown, or ambiguous because its name ran on two nodes
+// in the window, has no cohort.
+func markNodeEvents(groups map[groupKey]*Finding, th Thresholds) {
+	type restart struct {
+		workload string
+		at       float64
+	}
+	placed := func(rp restartPod) bool {
+		return rp.node != "" && !strings.Contains(rp.node, " or ") && rp.lastRestart > 0
+	}
+	byNode := map[string][]restart{}
+	for _, f := range groups {
+		for _, rp := range f.churn.pods {
+			if placed(rp) {
+				byNode[rp.node] = append(byNode[rp.node], restart{rp.workload, rp.lastRestart})
+			}
+		}
+	}
+	for _, f := range groups {
+		for i := range f.churn.pods {
+			rp := &f.churn.pods[i]
+			if !placed(*rp) {
+				continue
+			}
+			others := map[string]bool{}
+			for _, r := range byNode[rp.node] {
+				if r.workload != rp.workload && math.Abs(r.at-rp.lastRestart) <= th.NodeEventWindow.Seconds() {
+					others[r.workload] = true
+				}
+			}
+			rp.cohort = len(others)
+			rp.nodeEvent = rp.cohort >= th.NodeEventWorkloads
+		}
+	}
 }
 
 func (rp restartPod) quiet(end float64, th Thresholds) bool {
@@ -94,7 +165,7 @@ func (rp restartPod) quiet(end float64, th Thresholds) bool {
 
 func (rp restartPod) settled(end float64, th Thresholds) bool {
 	c := rp.cause()
-	return rp.quiet(end, th) && (c == causeClean || c == causeAppError)
+	return rp.quiet(end, th) && (c == causeClean || c == causeAppError || c == causeNodeEvent)
 }
 
 // churnHolds reports whether restart churn holds the container. It names the
@@ -132,7 +203,7 @@ func churnHolds(f *Finding, th Thresholds) bool {
 	}
 	f.Reasons = append(f.Reasons, measuredAbout(RestartChurnSettled, rp.pod, rp.restarts, float64(th.RestartChurn), Count, fmt.Sprintf(
 		"%s. That is at least %s before the end of the data and the cause is not memory (%s), so the restarts are treated as history and the container is sized from its usage. If it starts restarting again, the next run holds it as RESTART_CHURN.",
-		describeRestart(rp, end), age(th.RestartQuiet.Seconds()), causeText(rp))))
+		describeRestart(rp, end), age(th.RestartQuiet.Seconds()), causeText(rp, th))))
 	return false
 }
 
@@ -164,6 +235,9 @@ func churnHeldText(f *Finding, th Thresholds) string {
 	case causeUnknown:
 		s += " The cause is unknown: " + unknownWhy(*rp) + "." + caveat
 	default:
+		if rp.cause() == causeNodeEvent {
+			s += " It looks like the node or its container runtime restarted: " + nodeEventText(*rp, th) + "."
+		}
 		if f.OOMKilled {
 			s += " The container was OOMKilled in the window, so memory is not ruled out."
 		}
@@ -183,11 +257,7 @@ func describeRestart(rp restartPod, end float64) string {
 		when = age(end-rp.lastRestart) + " ago"
 	}
 	reason := "an unknown reason"
-	switch rp.reason {
-	case "":
-	case metrics.TermOther:
-		reason = "a reason other than OOMKilled, Error or Completed (such as StartError or ContainerCannotRun)"
-	default:
+	if rp.reason != "" {
 		reason = "reason " + rp.reason
 	}
 	exit := "an unknown exit code"
@@ -198,11 +268,25 @@ func describeRestart(rp restartPod, end float64) string {
 		rp.pod, node, rp.restarts, when, reason, exit)
 }
 
-func causeText(rp restartPod) string {
-	if rp.cause() == causeClean {
+func causeText(rp restartPod, th Thresholds) string {
+	switch rp.cause() {
+	case causeClean:
 		return "it exited on its own with exit code 0"
+	case causeNodeEvent:
+		return "the node or its container runtime restarted: " + nodeEventText(rp, th)
 	}
 	return fmt.Sprintf("it exited on its own with exit code %.0f, not a SIGKILL (137) or a failure to start (128)", rp.exitCode)
+}
+
+// nodeEventText is the evidence for a node-event: what the kubelet reported,
+// and how many other workloads on the node restarted with it.
+func nodeEventText(rp restartPod, th Thresholds) string {
+	others := "workloads"
+	if rp.cohort == 1 {
+		others = "workload"
+	}
+	return fmt.Sprintf("exit code 255 with reason %s is what the kubelet reports when a container's state was lost, and %d other %s with a pod on node %s restarted within %s of it",
+		rp.reason, rp.cohort, others, rp.node, age(th.NodeEventWindow.Seconds()))
 }
 
 func unknownWhy(rp restartPod) string {
@@ -212,9 +296,11 @@ func unknownWhy(rp restartPod) string {
 	case !rp.exitKnown:
 		return "the exit code is not exported"
 	case rp.exitCode == 137:
-		return "exit code 137 is a SIGKILL with no OOM event, which is the kernel or a liveness probe, and tare cannot tell which"
-	case rp.exitCode == 128 || rp.reason == "StartError" || rp.reason == "ContainerCannotRun" || rp.reason == metrics.TermOther:
+		return "exit code 137 without an OOM event is a SIGKILL: an OOM kill or a probe kill, tare cannot tell which"
+	case rp.exitCode == 128 || rp.reason == "StartError" || rp.reason == "ContainerCannotRun":
 		return "the container failed to start, which is how an OOMKill during init shows up"
+	case rp.lostState():
+		return fmt.Sprintf("exit code 255 with reason %s is what the kubelet reports when a container's state was lost; the node or container runtime may have restarted, but tare could not confirm it from other workloads on that node", rp.reason)
 	}
 	return "reason " + rp.reason + " says nothing about memory"
 }

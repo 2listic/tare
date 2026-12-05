@@ -72,7 +72,7 @@ type Finding struct {
 	// RestartPod and RestartNode name the pod a restart churn reason is
 	// about, and the node it ran on; LastRestart is when it last restarted,
 	// in unix seconds, zero when unknown; RestartCause is oom, clean,
-	// app-error or unknown (see churn.go). Empty unless a pod restarted at
+	// app-error, node-event or unknown (see churn.go). Empty unless a pod restarted at
 	// least RestartChurn times.
 	RestartPod   string
 	RestartNode  string

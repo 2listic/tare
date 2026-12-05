@@ -279,6 +279,12 @@ func unwrapReduce(t *testing.T, e string) string {
 	return e
 }
 
+// isReasonQuery reports the termination-reason lookup. It is keyed by reason
+// as well as by container, because the reason is read from its label.
+func isReasonQuery(e string) bool {
+	return strings.HasPrefix(e, "max by (namespace,pod,container,reason) (")
+}
+
 // isOwnerQuery reports a kube-state-metrics owner lookup. Those are keyed by pod
 // and owner, not by container, because they attribute pods rather than measure
 // containers.
@@ -327,7 +333,7 @@ func agentWide(expr string) bool {
 func containerQueries(seen []string) []string {
 	var out []string
 	for _, e := range seen {
-		if !agentWide(e) && !isOwnerQuery(e) {
+		if !agentWide(e) && !isOwnerQuery(e) && !isReasonQuery(e) {
 			out = append(out, e)
 		}
 	}
