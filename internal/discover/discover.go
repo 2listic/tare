@@ -12,6 +12,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -46,6 +47,19 @@ type Container struct {
 	// the heterogeneity check need to know which.
 	Node string
 
+	// Finished is a pod that has stopped (Succeeded or Failed) and holds no
+	// node any more. Its samples in the window are real history - a VM's
+	// migration source ran the guest until the switch-over - so it is still
+	// observed, but it is not where the workload runs and not one of its pods.
+	Finished bool
+
+	// Pending is a pod that has not started all its containers yet: waiting
+	// for a node, pulling images, or running init containers. Until it runs
+	// there is nothing for cAdvisor to report, so a Pending pod with no
+	// series is not a gap in the backend, and an unscheduled one holds no
+	// node and is not yet one of the workload's pods.
+	Pending bool
+
 	// GPUs is the whole accelerator devices this container requests. A GPU is
 	// an integer extended resource, so this is a count and never a size.
 	GPUs int64
@@ -64,6 +78,27 @@ type Container struct {
 
 	Spec          ceilings.Container
 	LastTermError string // e.g. "OOMKilled"
+
+	// VM is set on the compute container of a KubeVirt virt-launcher pod:
+	// the VirtualMachine whose spec this container's resources are derived
+	// from. Nil for every other container, including the pod's others.
+	VM *VMSpec
+}
+
+// Replica reports whether this pod counts as one of its workload's pods: it
+// has not finished, and it is not still waiting for a node. A pod the
+// scheduler has not placed holds nothing anywhere, so counting it multiplies
+// a saving that nothing would free.
+func (c Container) Replica() bool {
+	return !c.Finished && !(c.Pending && c.Node == "")
+}
+
+// MetricsExpected reports whether the backend should hold series for this
+// container. A Pending pod has not run yet and a finished one may have ended
+// between two scrapes, so for those a missing series is not a coverage gap.
+// Series that do exist still count as coverage.
+func (c Container) MetricsExpected() bool {
+	return !c.Finished && !c.Pending
 }
 
 // Client wraps the Kubernetes clientset.
@@ -75,6 +110,23 @@ type Client struct {
 	// anything tare hands back to run later, such as -o patch, can be pinned
 	// to the cluster it was measured on. Empty when the config has none.
 	Context string
+
+	// Server is the API server's address, which names the cluster in tare's
+	// on-disk cache: a proxied Prometheus service is named the same in every
+	// cluster. Empty for a client built over a clientset.
+	Server string
+
+	// ReusePodList lets Pods use the cluster-wide pod list Containers already
+	// made, instead of asking the same LIST again minutes later. The report
+	// sets it; the answer is the cluster as of the first LIST.
+	ReusePodList bool
+
+	// mu guards what follows: the command reads independent things at once.
+	mu sync.Mutex
+
+	// allPods is the cluster-wide pod list Containers made, for Pods to use
+	// instead of asking the same LIST again; see Pods.
+	allPods *corev1.PodList
 
 	// idxs caches one workload index per namespace scope. Both the sizing pass
 	// and the packing replay need to know which controller owns a pod, and
@@ -96,6 +148,8 @@ type Client struct {
 // warn records a read that failed without being fatal.
 func (c *Client) warn(format string, args ...any) {
 	w := fmt.Sprintf(format, args...)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.warnings = append(c.warnings, w)
 	for _, a := range args {
 		if err, ok := a.(error); ok && errors.IsForbidden(err) {
@@ -109,12 +163,18 @@ func (c *Client) warn(format string, args ...any) {
 
 // Denied reports whether a warning from Warnings was a refusal by the API
 // server rather than a read that failed.
-func (c *Client) Denied(warning string) bool { return c.denied[warning] }
+func (c *Client) Denied(warning string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.denied[warning]
+}
 
 // Warnings lists the non-fatal read failures of this run, usually RBAC. Each
 // one silently removes a finding from the report, so none of them is allowed
 // to stay inside this package.
 func (c *Client) Warnings() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	out := []string{}
 	seen := map[string]bool{}
 	for _, w := range c.warnings {
@@ -133,6 +193,8 @@ func (c *Client) Warnings() []string {
 // index returns the workload index for a namespace scope, building it once.
 func (c *Client) index(namespaces []string) *workloadIndex {
 	key := strings.Join(namespaces, ",")
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if x, ok := c.idxs[key]; ok {
 		return x
 	}
@@ -177,7 +239,7 @@ func NewClient(kubeconfig, context string) (*Client, error) {
 			context = raw.CurrentContext
 		}
 	}
-	return &Client{cs: cs, dyn: dyn, Context: context}, nil
+	return &Client{cs: cs, dyn: dyn, Context: context, Server: cfg.Host}, nil
 }
 
 // UserAgent identifies tare in API server audit logs. A cluster admin watching
@@ -218,6 +280,11 @@ func (c *Client) Containers(ctx context.Context, namespaces []string) ([]Contain
 		pods, err := c.cs.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("listing pods in %s: %w%s", describeScope(ns), err, podListHelp(ns, err))
+		}
+		if ns == metav1.NamespaceAll && c.ReusePodList {
+			c.mu.Lock()
+			c.allPods = pods
+			c.mu.Unlock()
 		}
 		for i := range pods.Items {
 			out = append(out, c.fromPod(ctx, idx, &pods.Items[i])...)
@@ -270,6 +337,7 @@ func podListHelp(ns string, err error) string {
 
 func (c *Client) fromPod(ctx context.Context, idx *workloadIndex, pod *corev1.Pod) []Container {
 	workload := idx.ownerOf(ctx, pod)
+	vm := idx.vmFor(ctx, pod)
 
 	var out []Container
 	for i := range pod.Spec.Containers {
@@ -282,6 +350,8 @@ func (c *Client) fromPod(ctx context.Context, idx *workloadIndex, pod *corev1.Po
 			Workload:     workload,
 			WorkloadKind: kindOf(workload),
 			Node:         pod.Spec.NodeName,
+			Finished:     pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed,
+			Pending:      pod.Status.Phase == corev1.PodPending,
 			QoS:          string(pod.Status.QOSClass),
 			CPURequest:   milli(spec.Resources.Requests, corev1.ResourceCPU),
 			CPULimit:     milli(spec.Resources.Limits, corev1.ResourceCPU),
@@ -294,6 +364,9 @@ func (c *Client) fromPod(ctx context.Context, idx *workloadIndex, pod *corev1.Po
 		}
 		cc.Spec = specFor(spec, cc.MemLimit)
 		cc.LastTermError = lastTermination(pod, spec.Name)
+		if vm != nil && spec.Name == VMComputeContainer {
+			cc.VM = vm
+		}
 		out = append(out, cc)
 	}
 	return out

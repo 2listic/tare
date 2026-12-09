@@ -294,7 +294,7 @@ func TestFailingAgentIsExcluded(t *testing.T) {
 		t.Fatal(err)
 	}
 	var queried int
-	for _, e := range f.seen {
+	for _, e := range f.queries() {
 		if strings.Contains(e, "tare_cpu_wait_seconds_total{") {
 			queried++
 			if !strings.Contains(e, `tare_cpu_wait_seconds_total{instance!~"10\\.0\\.0\\.7:9105"}`) {
@@ -334,7 +334,7 @@ func TestAgentAbsenceReportedOnlyWithoutPSI(t *testing.T) {
 		if !psi && (len(h) != 1 || h[0].OK()) {
 			t.Errorf("PSI absent: agent absence must be reported once, got %+v", h)
 		}
-		for _, e := range f.seen {
+		for _, e := range f.queries() {
 			if strings.Contains(e, "tare_cpu_wait_seconds_total{") {
 				t.Errorf("CPU wait queried with no agent present: %s", truncate(e))
 			}

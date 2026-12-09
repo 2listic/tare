@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/2listic/tare/internal/analyze"
@@ -33,8 +34,9 @@ type options struct {
 	promURL, namespaces, kubeconfig, kubectx string
 	output, verdicts                         string
 	window, timeout                          time.Duration
-	top                                      int
+	top, promConcurrency                     int
 	bySavings, all, explain, demo, redact    bool
+	refresh, noCache                         bool
 	showVersion                              bool
 	nodeWatts                                float64
 	gridIntensity                            string
@@ -62,6 +64,9 @@ func defineFlags(fs *flag.FlagSet) *options {
 	fs.BoolVar(&o.explain, "explain", false, "after the tables, print the sentence behind every evidence code. The tables say what was measured; this says what it means and what it does not rule out.")
 	fs.BoolVar(&o.demo, "demo", false, "report on simulated workloads instead of a cluster, so the output can be seen without Kubernetes or Prometheus")
 	fs.DurationVar(&o.timeout, "timeout", 10*time.Minute, "give up after this long. A cluster-wide run on a large cluster is mostly waiting for the API server and Prometheus")
+	fs.IntVar(&o.promConcurrency, "prom-concurrency", metrics.DefaultConcurrency, "how many Prometheus queries to run at once. Every query is evaluated at the same instant, so the report is the same at any setting; 1 runs them one after another")
+	fs.BoolVar(&o.refresh, "refresh", false, "ignore the on-disk query cache and rewrite it. Whole past days of the max and min queries are kept under the user cache directory (tare/), so a later run asks Prometheus only for the newest day and the window's partial first day; the answers are the same either way")
+	fs.BoolVar(&o.noCache, "no-cache", false, "neither read nor write the on-disk query cache: every query asks Prometheus for the whole window, as before")
 	fs.BoolVar(&o.redact, "redact", false, "replace namespace, workload, container and node names with stable hashes, so a report can be sent to someone who should not see them. The hash is stable, not secret: a guessed name can be confirmed")
 	fs.BoolVar(&o.showVersion, "version", false, "print the version and exit")
 	// -n is what people actually type, and kubectl has trained them to.
@@ -125,6 +130,9 @@ func run() error {
 	}
 	if err := checkFactors(sub, o.nodeWatts, set); err != nil {
 		return err
+	}
+	if o.promConcurrency < 1 {
+		return fmt.Errorf("--prom-concurrency must be at least 1")
 	}
 	if o.gridIntensity != "" {
 		if o.grid, o.gridSource, err = report.ParseGrid(o.gridIntensity); err != nil {
@@ -198,46 +206,14 @@ func runCluster(sub string, o *options, namespaces []string) error {
 		return runCheck(ctx, os.Stdout, kc, namespaces, o.promURL, o.window, o.all)
 	}
 
-	progressf("reading pods from %s", scopeLabel(namespaces, o.redact))
-	containers, err := kc.Containers(ctx, namespaces)
+	g, err := gather(ctx, kc, o, namespaces)
 	if err != nil {
 		return fail(err)
 	}
-	if !o.all {
-		containers = slices.DeleteFunc(containers, func(c discover.Container) bool {
-			return discover.SkipNamespace(c.Namespace)
-		})
-	}
-	progressf("%d containers", len(containers))
-
-	src, err := buildSource(ctx, kc, o.promURL, o.redact)
-	if err != nil {
-		return fail(err)
-	}
-	window, windowNote := resolveWindow(src, namespaces, o.window)
-
-	srcLabel := src.Describe()
-	if o.redact {
-		srcLabel = report.RedactSource(srcLabel)
-	}
-	// Listing nodes is a cluster-scoped read a namespace-scoped user may not
-	// have. Its absence costs the per-node findings, the node-count delta and
-	// the node half of the CPU wait rule, and is reported rather than silently
-	// producing a report that looks complete.
-	inv := kc.Nodes(ctx)
-	if pl, ok := src.(metrics.Placer); ok {
-		pl.SetPlacement(placements(containers, inv))
-	}
-
-	progressf("querying %s over %s", srcLabel, windowNote)
-	obs, err := src.Observe(namespaces, window)
-	if err != nil {
-		return fail(err)
-	}
+	src, containers, window, windowNote, inv, obs := g.src, g.containers, g.window, g.windowNote, g.inv, g.obs
 	coverage, covCounts := coverageNote(containers, obs)
 
-	constraints := kc.LoadConstraints(ctx, namespaces)
-	cluster := analyze.Cluster{Constraints: constraints, Nodes: inv, NodeUtil: observeNodes(src, inv, window)}
+	cluster := analyze.Cluster{Constraints: g.constraints, Nodes: inv, NodeUtil: g.nodeUtil, VMs: g.vms}
 	findings := analyze.RunWithCluster(containers, obs, cluster, window, analyze.DefaultThresholds())
 
 	rep := &report.Report{
@@ -247,7 +223,7 @@ func runCluster(sub string, o *options, namespaces []string) error {
 	}
 	// The node-count delta is computed over the WHOLE cluster, before the
 	// display filters cut the finding list down.
-	rep.Nodes, rep.Commitment, rep.DrainBlockers = replayNodes(ctx, kc, inv, findings, namespaces)
+	rep.Nodes, rep.Commitment, rep.DrainBlockers = replayFrom(inv, findings, g.replay)
 	// After every cluster read, so a refusal anywhere above is in the report.
 	rep.Missing = signalGaps(src, kc)
 	rep.CoverageCounts = covCounts
@@ -260,6 +236,133 @@ func runCluster(sub string, o *options, namespaces []string) error {
 		return emit(rep, o.output, o.explain)
 	}
 	return runDiff(rep.Findings, o.repo, o.write, o.kustomize, o.prBody, src.Describe(), windowNote)
+}
+
+// gathered is everything a report reads from the cluster and the metrics
+// backend.
+type gathered struct {
+	containers  []discover.Container
+	src         metrics.Source
+	window      time.Duration
+	windowNote  string
+	inv         discover.Inventory
+	obs         map[metrics.Key]*metrics.Observation
+	constraints map[string]discover.Constraints
+	nodeUtil    map[string]metrics.NodeObservation
+	vms         map[metrics.VMKey]*metrics.VMObservation
+	replay      replayInput
+}
+
+// gather does the reads of a report, overlapped (issue #19). Each one was a
+// phase that waited for the one before; the only real dependencies are these:
+//
+//   - the Prometheus queries need the window, which needs the source;
+//   - the node half of the CPU wait rule needs the pods and the nodes;
+//   - the replay's pod list needs the disruption budgets.
+//
+// So the pod and node lists run beside the source lookup, the window probe and
+// the one query batch Prefetch starts, and the reads only the analysis and the
+// replay need run while Observe's answers come in. Every result, and the
+// first error, is the one the sequential order produced: errors are taken in
+// that order, and every apply loop still runs in it.
+func gather(ctx context.Context, kc *discover.Client, o *options, namespaces []string) (*gathered, error) {
+	g := &gathered{}
+	kc.ReusePodList = true
+
+	progressf("reading pods from %s", scopeLabel(namespaces, o.redact))
+	type listed struct {
+		containers []discover.Container
+		err        error
+	}
+	pods := make(chan listed, 1)
+	go func() {
+		c, err := kc.Containers(ctx, namespaces)
+		pods <- listed{c, err}
+	}()
+	// Listing nodes is a cluster-scoped read a namespace-scoped user may not
+	// have. Its absence costs the per-node findings, the node-count delta and
+	// the node half of the CPU wait rule, and is reported rather than silently
+	// producing a report that looks complete.
+	nodes := make(chan discover.Inventory, 1)
+	go func() { nodes <- kc.Nodes(ctx) }()
+
+	src, srcErr := buildSource(ctx, kc, o.promURL, o.redact)
+	var prom *metrics.Prom
+	if srcErr == nil {
+		prom, _ = src.(*metrics.Prom)
+		if prom != nil {
+			prom.Concurrency, prom.Progress = o.promConcurrency, queryProgress
+			endpoint := src.Describe()
+			if o.promURL == "" && kc.Server != "" {
+				endpoint += " via " + kc.Server
+			}
+			prom.Cache = dayCache(o, endpoint)
+		}
+		g.window, g.windowNote = resolveWindow(src, namespaces, o.window)
+		if prom != nil {
+			defer prom.Prefetch(namespaces, g.window)()
+		}
+	}
+
+	l := <-pods
+	g.inv = <-nodes
+	if l.err != nil {
+		return nil, l.err
+	}
+	if srcErr != nil {
+		return nil, srcErr
+	}
+	g.src, g.containers = src, l.containers
+	if !o.all {
+		g.containers = slices.DeleteFunc(g.containers, func(c discover.Container) bool {
+			return discover.SkipNamespace(c.Namespace)
+		})
+	}
+	progressf("%d containers", len(g.containers))
+
+	if pl, ok := src.(metrics.Placer); ok {
+		pl.SetPlacement(placements(g.containers, g.inv))
+	}
+	if prom != nil {
+		if !g.inv.Partial && len(g.inv.IPs()) > 0 {
+			defer prom.PrefetchNodes(g.window)()
+		}
+		if slices.ContainsFunc(g.containers, func(c discover.Container) bool { return c.VM != nil }) {
+			defer prom.PrefetchVMs(namespaces, g.window)()
+		}
+	}
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Add(2)
+	go func() { defer wg.Done(); g.constraints = kc.LoadConstraints(ctx, namespaces) }()
+	go func() { defer wg.Done(); g.replay = readReplay(ctx, kc, g.inv) }()
+
+	srcLabel := src.Describe()
+	if o.redact {
+		srcLabel = report.RedactSource(srcLabel)
+	}
+	progressf("querying %s over %s", srcLabel, g.windowNote)
+	obs, err := src.Observe(namespaces, g.window)
+	if err != nil {
+		return nil, err
+	}
+	g.obs = obs
+	g.nodeUtil = observeNodes(src, g.inv, g.window)
+	g.vms = observeVMs(src, g.containers, namespaces, g.window)
+	return g, nil
+}
+
+// dayCache is the per-day query cache the flags ask for, or nil.
+func dayCache(o *options, endpoint string) *metrics.DayCache {
+	if o.noCache {
+		return nil
+	}
+	dir, err := metrics.DefaultCacheDir()
+	if err != nil {
+		return nil
+	}
+	return &metrics.DayCache{Dir: dir, Endpoint: endpoint, Refresh: o.refresh}
 }
 
 // resolveWindow asks for a window that exists. Confidence is driven by sample
@@ -332,24 +435,72 @@ func observeNodes(src metrics.Source, inv discover.Inventory, window time.Durati
 	return out
 }
 
+// observeVMs reads virt-handler's per-VMI series, only when the inventory
+// holds a KubeVirt VM: on any other cluster every one of them would be an
+// absent signal in the report header, about a component nobody runs.
+func observeVMs(src metrics.Source, containers []discover.Container, namespaces []string,
+	window time.Duration) map[metrics.VMKey]*metrics.VMObservation {
+	vo, ok := src.(metrics.VMObserver)
+	if !ok || !slices.ContainsFunc(containers, func(c discover.Container) bool { return c.VM != nil }) {
+		return nil
+	}
+	out, err := vo.ObserveVMs(namespaces, window)
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
 // replayNodes computes the node-count delta, what each node has promised, and
 // the disruption budgets that would refuse a drain. A node-count saving that
 // the cluster would refuse to perform is not a saving.
-func replayNodes(ctx context.Context, kc *discover.Client, inv discover.Inventory, findings []analyze.Finding,
-	namespaces []string) (delta packing.Result, commitment []packing.Commitment, blockers []string) {
+func replayNodes(ctx context.Context, kc *discover.Client, inv discover.Inventory, findings []analyze.Finding) (delta packing.Result, commitment []packing.Commitment, blockers []string) {
+	return replayFrom(inv, findings, readReplay(ctx, kc, inv))
+}
+
+// replayInput is what the replay reads from the cluster.
+type replayInput struct {
+	pdbs []discover.PDB
+	pods []discover.Pod
+	err  error
+}
+
+// readReplay reads the replay's budgets and pods, nothing when the nodes
+// could not be read.
+func readReplay(ctx context.Context, kc *discover.Client, inv discover.Inventory) replayInput {
+	if inv.Partial {
+		return replayInput{}
+	}
+	pdbs := kc.PDBs(ctx, nil)
+	pods, err := kc.Pods(ctx, nil, pdbs)
+	return replayInput{pdbs, pods, err}
+}
+
+// replayFrom is replayNodes over reads already made.
+func replayFrom(inv discover.Inventory, findings []analyze.Finding, in replayInput) (delta packing.Result, commitment []packing.Commitment, blockers []string) {
 	if inv.Partial {
 		delta.SelfCheck = inv.Reason
 		return delta, nil, nil
 	}
-	pdbs := kc.PDBs(ctx, namespaces)
-	for _, p := range pdbs {
+	// The replay packs nodes, and a node holds every namespace's pods, not
+	// only the ones the report is scoped to. Packing only the scoped pods
+	// handed out the room the others occupy: with -n, a VM "fitted" beside
+	// another on a node whose DaemonSets and infrastructure pods the replay
+	// never saw, and a node was reported as emptiable that the scheduler
+	// would refuse to empty (KNOWN-FAILURES 71). So the pods and budgets are
+	// read cluster-wide whatever the scope; only the scoped workloads have
+	// findings, so only they are resized, and the rest are packed as they are.
+	for _, p := range in.pdbs {
 		if p.Blocking {
 			blockers = append(blockers, p.Why)
 		}
 	}
-	pods, err := kc.Pods(ctx, namespaces, pdbs)
+	pods, err := in.pods, in.err
 	if err != nil {
-		delta.SelfCheck = fmt.Sprintf("cannot list pods (%v)", err)
+		// Falling back to the scoped pods would produce numbers that look
+		// complete and are not: refuse the replay instead.
+		delta.SelfCheck = fmt.Sprintf("cannot list the pods of every namespace (%v): "+
+			"the node replay needs every pod on a node, so the node-count delta is omitted", err)
 		return delta, nil, blockers
 	}
 	return packing.Replay(inv, pods, report.Sizer(findings)), packing.Commitments(inv, pods), blockers
@@ -396,7 +547,12 @@ func coverageNote(containers []discover.Container, obs map[metrics.Key]*metrics.
 		// actually built from.
 		k := row{c.Namespace, c.Workload, c.Name}
 		o := obs[metrics.Key{Namespace: c.Namespace, Pod: c.Pod, Container: c.Name}]
-		if o == nil || o.Samples == 0 {
+		has := o != nil && o.Samples > 0
+		if !has && !c.MetricsExpected() {
+			continue // a Pending or finished pod is not a gap in the backend
+		}
+		cov.Total++
+		if !has {
 			cov.Missing++
 			missingIn[k]++
 		} else {
@@ -404,9 +560,8 @@ func coverageNote(containers []discover.Container, obs map[metrics.Key]*metrics.
 		}
 	}
 	if cov.Missing == 0 {
-		return "", cov
+		return "", report.Coverage{}
 	}
-	cov.Total = len(containers)
 	for k, n := range missingIn {
 		if !covered[k] {
 			cov.Dark += n
@@ -524,6 +679,7 @@ func emit(r *report.Report, format string, verbose bool) error {
 func buildSource(ctx context.Context, kc *discover.Client, promURL string, redact bool) (metrics.Source, error) {
 	if promURL != "" {
 		prom := metrics.NewProm(promURL)
+		prom.Ctx = ctx
 		if redact {
 			prom.ScrubErrors(report.Scrubber())
 		}
@@ -544,6 +700,7 @@ func buildSource(ctx context.Context, kc *discover.Client, promURL string, redac
 				"  or set TARE_PROMETHEUS in the environment.")
 	}
 
+	prom.Ctx = ctx
 	if redact {
 		prom.ScrubErrors(report.Scrubber(c.Namespace, c.Service))
 	}
