@@ -8,6 +8,7 @@ import (
 	"github.com/2listic/tare/internal/analyze"
 	"github.com/2listic/tare/internal/discover"
 	"github.com/2listic/tare/internal/metrics"
+	"github.com/2listic/tare/internal/report"
 )
 
 const gpuWindow = 7 * 24 * time.Hour
@@ -212,5 +213,56 @@ func TestStarvedHostMakesAnUnderusedGPU(t *testing.T) {
 	}
 	if !has(f, analyze.GPUCPUBound) {
 		t.Errorf("codes %v, want GPU_CPU_BOUND", codes(f))
+	}
+}
+
+// One replica measured idle must not speak for one nobody measured. Two
+// replicas each hold a GPU; dcgm-exporter names only the first (the second's
+// node runs no exporter). Before the fix the workload was IDLE with GPU_IDLE,
+// and the totals counted both devices idle and none unmeasured.
+func TestGPUIdleNeedsEveryReplicaMeasured(t *testing.T) {
+	now := float64(time.Now().Unix())
+	from := now - gpuWindow.Seconds()
+	var cons []discover.Container
+	obs := map[metrics.Key]*metrics.Observation{}
+	var nodes []discover.Node
+	for i, pod := range []string{"worker-0", "worker-1"} {
+		node := []string{"gpu-0", "gpu-1"}[i]
+		k := metrics.Key{Namespace: "gpu-lab", Pod: pod, Container: "worker"}
+		cons = append(cons, discover.Container{Namespace: k.Namespace, Pod: k.Pod, Name: k.Container,
+			Workload: "Deployment/worker", WorkloadKind: "Deployment", Node: node,
+			CPURequest: 1000, MemRequest: 256 << 20, MemLimit: 256 << 20, GPUs: 1, GPUResource: "nvidia.com/gpu"})
+		o := &metrics.Observation{Key: k, CPUUsageP95: 0.001, CPUUsageMax: 0.001, CPUSteadyMax: 0.001,
+			MemWorkingSet: 64 << 20, MemP95: 64 << 20, MemEarly: 64 << 20, MemLate: 64 << 20,
+			Samples: int(gpuWindow.Seconds() / 15), FirstSeen: from, LastSeen: now}
+		for _, s := range []metrics.Signal{metrics.SigCPUUsage, metrics.SigCPUPeak, metrics.SigMemory, metrics.SigMemP95,
+			metrics.SigPSI, metrics.SigPSIAvg, metrics.SigMemTrend, metrics.SigOOM, metrics.SigRestarts} {
+			o.Mark(s)
+		}
+		if i == 0 {
+			o.GPU = fullSpan(metrics.GPUObservation{IdleDevices: []string{"GPU-0"}})
+		}
+		obs[k] = o
+		nodes = append(nodes, discover.Node{Name: node, Cores: 16, AllocCPU: 16000, AllocMem: 15 << 30,
+			Schedulable: true, Arch: "amd64", GPUs: 1, GPUResource: "nvidia.com/gpu"})
+	}
+	fs := analyze.RunWithCluster(cons, obs, analyze.Cluster{Nodes: discover.Inventory{Nodes: nodes}},
+		gpuWindow, analyze.DefaultThresholds())
+	if len(fs) != 1 {
+		t.Fatalf("got %d findings", len(fs))
+	}
+	f := fs[0]
+	if f.Verdict == analyze.Idle {
+		t.Errorf("verdict IDLE from one of two replicas measured: %v", codes(f))
+	}
+	got := codes(f)
+	if slices.Contains(got, analyze.GPUIdle) || slices.Contains(got, analyze.GPUDeviceUnused) {
+		t.Errorf("GPU idleness concluded with a replica unmeasured: %v", got)
+	}
+	if !slices.Contains(got, analyze.GPUNotMeasured) {
+		t.Errorf("want GPU_NOT_MEASURED for the unmeasured replica, got %v", got)
+	}
+	if s := report.Totals(fs); s.GPUsIdle != 0 || s.GPUsUnmeasured != 2 {
+		t.Errorf("totals: %d idle, %d unmeasured of %d; want 0 idle, 2 unmeasured", s.GPUsIdle, s.GPUsUnmeasured, s.GPUsHeld)
 	}
 }

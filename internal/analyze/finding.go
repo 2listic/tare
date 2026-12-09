@@ -41,6 +41,10 @@ type Finding struct {
 	GPUShared     bool
 	GPUSharedWith []string
 	gpuPods       int
+	// gpuUnmeasured counts live replicas holding a GPU with no device
+	// metrics. Any at all and no GPU conclusion is drawn: an unmeasured
+	// replica may be the busy one.
+	gpuUnmeasured int
 	// cpuHeldForGPU records that the CPU request was held because lowering it
 	// could starve a GPU, so it must not also be reported as wasted.
 	cpuHeldForGPU bool

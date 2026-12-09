@@ -1245,6 +1245,29 @@ raise. That usage is also depressed by the throttling, so the raise is a floor
 too; it errs in the safe direction, since the starvation hold never lowers
 anything, but it can read as more of an answer than it is.
 
+## 58. One measured replica proved a workload's GPUs idle
+
+**Looked like:** a two-replica GPU Deployment, IDLE with `GPU_IDLE`, and the
+summary line `GPUs idle 2 of 2` with nothing unmeasured.
+
+**Was actually:** one replica measured. dcgm-exporter named only the replica on
+a node it ran on; the other held its GPU with no device metric at all. The
+fold takes the worst case over the replicas it has data for, so the one idle
+replica set `GPUBusyMax` to 0 and `Have[gpu-busy]` to true for the whole
+workload, and the totals multiplied by `Pods`. `holdStale` in the same branch
+was written to avoid exactly this ("2 of 3 never shrinks to 2 of 2"); the GPU
+path was not.
+
+**Caught by:** PR #15 review, asking what a partial exporter rollout would
+report. `kubectl tare check`'s own attribution message names the causes: pods
+newer than the last scrape, nodes the exporter does not run on.
+
+**Fixed by:** `aggregate` counts live GPU replicas with no device metrics. Any
+at all and no GPU verdict is drawn: `GPU_NOT_MEASURED` ("1 of its 2
+replicas..."), `gpuProvedIdle` false so the workload cannot be IDLE on GPU
+grounds, and the devices count as unmeasured in the totals.
+`TestGPUIdleNeedsEveryReplicaMeasured`, checked red with the fix reverted.
+
 ## Open, and not yet solved
 
 **A workload redeployed more than once a day never has usable CPU wait.**

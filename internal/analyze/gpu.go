@@ -175,7 +175,7 @@ func gpuCovered(f *Finding, window time.Duration, th Thresholds) bool {
 // be called IDLE: a whole, unshared device whose busy-time never left zero
 // for most of the window.
 func gpuProvedIdle(f *Finding, window time.Duration, th Thresholds) bool {
-	return f.GPUs > 0 && !discover.IsMIGResource(f.GPUResource) && !f.GPUShared &&
+	return f.GPUs > 0 && !discover.IsMIGResource(f.GPUResource) && !f.GPUShared && f.gpuUnmeasured == 0 &&
 		f.hasSignal(metrics.SigGPUBusy) && f.GPUBusyMax == 0 && gpuCovered(f, window, th)
 }
 
@@ -221,6 +221,12 @@ func applyGPUUsage(f *Finding, window time.Duration, th Thresholds) {
 		f.Reasons = append(f.Reasons, measured(GPUNotMeasured, float64(f.GPUs), 0, Count, fmt.Sprintf(
 			"this container holds %d GPU allocation(s) and no device metric names it, so whether it uses them is unknown. "+
 				"dcgm-exporter in Kubernetes mode attributes devices to pods; without it, an idle GPU and a busy one look the same here.", f.GPUs)))
+		return
+	case f.gpuUnmeasured > 0:
+		f.Reasons = append(f.Reasons, measured(GPUNotMeasured, float64(f.gpuUnmeasured), float64(f.Pods), Count, fmt.Sprintf(
+			"%d of its %d replicas hold a GPU that no device metric names (a pod newer than the last scrape, or a node "+
+				"dcgm-exporter does not run on), so the measured replicas cannot speak for them: no GPU usage verdict is drawn",
+			f.gpuUnmeasured, f.Pods)))
 		return
 	}
 
