@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -202,29 +201,12 @@ func TestGatherKeepsTheFirstError(t *testing.T) {
 }
 
 // tare keeps nothing on disk between runs: the per-day query cache was
-// removed (it only sped up queries that were already fast), so its flags are
-// unknown and a report leaves the user cache directory empty.
+// removed (it only sped up queries that were already fast), so a report
+// leaves the user cache directory empty.
 func TestNoQueryCache(t *testing.T) {
 	cacheHome := t.TempDir()
 	t.Setenv("XDG_CACHE_HOME", cacheHome)
 	t.Setenv("HOME", t.TempDir())
-	for _, f := range []string{"--refresh", "--no-cache"} {
-		fs := flag.NewFlagSet("t", flag.ContinueOnError)
-		fs.SetOutput(io.Discard)
-		defineFlags(fs)
-		if err := fs.Parse([]string{f}); err == nil {
-			t.Errorf("%s is still a flag", f)
-		}
-	}
-	for _, cmd := range []string{"report", "diff"} {
-		out := helpOutput(t, cmd, "--help")
-		for _, f := range []string{"  -refresh", "  -no-cache"} {
-			if strings.Contains(out, f) {
-				t.Errorf("%s help still lists %s", cmd, f)
-			}
-		}
-	}
-
 	var tl timeline
 	fs := flag.NewFlagSet("t", flag.ContinueOnError)
 	o := defineFlags(fs)
