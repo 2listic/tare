@@ -258,6 +258,55 @@ func TestProgressCountsEveryQuery(t *testing.T) {
 	}
 }
 
+// Progress counts the whole run, not each batch: a second batch adds its
+// queries to the total, done climbs by one per query to the end, and calls
+// never overlap, so a progress bar can draw from them directly.
+func TestProgressCountsTheWholeRun(t *testing.T) {
+	f := newFakeProm(func(string) (string, int) { return vector("app", 1), 200 })
+	defer f.Close()
+	type call struct{ done, total int }
+	var (
+		mu     sync.Mutex
+		calls  []call
+		inside int32
+	)
+	p := NewProm(f.URL)
+	p.Progress = func(done, total int, name string, took time.Duration) {
+		if atomic.AddInt32(&inside, 1) != 1 {
+			t.Error("progress calls overlap")
+		}
+		time.Sleep(time.Millisecond)
+		mu.Lock()
+		calls = append(calls, call{done, total})
+		mu.Unlock()
+		atomic.AddInt32(&inside, -1)
+	}
+	if _, err := p.ObserveVMs(nil, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.ObserveNodes([]string{"10.0.0.1"}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	n := len(vmQueries(nil, time.Hour)) + len(nodeQueries(time.Hour))
+	if len(calls) != n {
+		t.Fatalf("want %d progress calls, got %d: %v", n, len(calls), calls)
+	}
+	for i, c := range calls {
+		if c.done != i+1 {
+			t.Errorf("call %d: done %d, want %d", i, c.done, i+1)
+		}
+		if i > 0 && c.total < calls[i-1].total {
+			t.Errorf("call %d: total went down from %d to %d", i, calls[i-1].total, c.total)
+		}
+		if c.done > c.total {
+			t.Errorf("call %d: done %d is past total %d", i, c.done, c.total)
+		}
+	}
+	if last := calls[n-1]; last.done != n || last.total != n {
+		t.Errorf("the run ends at %d/%d, want %d/%d", last.done, last.total, n, n)
+	}
+}
+
 // The per-request ceiling is the run's --timeout, not a fixed minute: a
 // month-long percentile on a busy Prometheus can take longer than that and
 // still be worth waiting for.
