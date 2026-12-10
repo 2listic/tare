@@ -109,7 +109,6 @@ func (p *Prom) prefetch(jobs ...job) (release func()) {
 	var (
 		mu    sync.Mutex
 		next  int
-		done  int
 		calls []*call
 		owned []job
 		wg    sync.WaitGroup
@@ -151,6 +150,9 @@ func (p *Prom) prefetch(jobs ...job) (release func()) {
 	}
 
 	total := len(tasks)
+	p.progressMu.Lock()
+	p.total += total
+	p.progressMu.Unlock()
 	for range min(p.concurrency(), total) {
 		wg.Add(1)
 		go func() {
@@ -171,10 +173,10 @@ func (p *Prom) prefetch(jobs ...job) (release func()) {
 				began := time.Now()
 				t.run(ctx)
 				if p.Progress != nil && ctx.Err() == nil {
-					mu.Lock()
-					done++
-					p.Progress(done, total, t.name, time.Since(began))
-					mu.Unlock()
+					p.progressMu.Lock()
+					p.progressDone++
+					p.Progress(p.progressDone, p.total, t.name, time.Since(began))
+					p.progressMu.Unlock()
 				}
 			}
 		}()

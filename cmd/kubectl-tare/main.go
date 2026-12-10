@@ -268,6 +268,9 @@ type gathered struct {
 func gather(ctx context.Context, kc *discover.Client, o *options, namespaces []string) (*gathered, error) {
 	g := &gathered{}
 	kc.ReusePodList = true
+	// Deferred first, so it runs last: after every batch is released, the
+	// bar is replaced by its summary and the report starts on a clean line.
+	defer queriesDone()
 
 	progressf("reading pods from %s", scopeLabel(namespaces, o.redact))
 	type listed struct {

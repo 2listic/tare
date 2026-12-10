@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/term"
@@ -21,17 +23,127 @@ import (
 // It writes to stderr, and only to a terminal: a report piped into jq or a file
 // belongs to a script, and a script does not need to be told what is happening.
 func progressf(format string, args ...any) {
-	if !term.IsTerminal(int(os.Stderr.Fd())) {
-		return
+	if bar := stderrBar(); bar != nil {
+		bar.printf(format, args...)
 	}
-	fmt.Fprintf(os.Stderr, "... "+format+"\n", args...)
 }
 
-// queryProgress is one line per Prometheus query as it finishes, numbered
-// within its set: on a month-long window a single query can take a minute,
-// and naming it says which one the run is waiting for.
-func queryProgress(done, total int, name string, took time.Duration) {
-	progressf("query %d/%d %s %.1fs", done, total, name, took.Seconds())
+// queryProgress feeds the Prometheus queries to the progress bar. A line per
+// query was fifty lines of scrolling for one report; the bar is one line that
+// still says how far along the run is and what finished last.
+func queryProgress(done, total int, name string, _ time.Duration) {
+	if bar := stderrBar(); bar != nil {
+		bar.update(done, total, name)
+	}
+}
+
+// queriesDone ends the bar with its summary line, before the report is
+// written under it.
+func queriesDone() {
+	if bar := stderrBar(); bar != nil {
+		bar.finish()
+	}
+}
+
+var (
+	barOnce sync.Once
+	theBar  *queryBar
+)
+
+// stderrBar is the run's bar, or nil when stderr is not a terminal.
+func stderrBar() *queryBar {
+	barOnce.Do(func() {
+		fd := int(os.Stderr.Fd())
+		if !term.IsTerminal(fd) {
+			return
+		}
+		theBar = &queryBar{out: os.Stderr, now: time.Now, cols: func() int {
+			if w, _, err := term.GetSize(fd); err == nil && w > 0 {
+				return w
+			}
+			return 80
+		}}
+	})
+	return theBar
+}
+
+// queryBar is one status line redrawn in place. Messages printed while it is
+// up go above it, and finish replaces it with a summary, so what is left on
+// the screen is the messages and one line about the queries.
+type queryBar struct {
+	out  io.Writer
+	cols func() int
+	now  func() time.Time
+
+	mu          sync.Mutex
+	start       time.Time
+	done, total int
+	name        string
+	shown       bool // the bar is on screen, on the current line
+}
+
+const eraseLine = "\r\x1b[K"
+
+func (b *queryBar) update(done, total int, name string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.start.IsZero() {
+		b.start = b.now()
+	}
+	b.done, b.total, b.name = done, total, name
+	b.draw()
+}
+
+func (b *queryBar) draw() {
+	fmt.Fprint(b.out, eraseLine+barLine(b.done, b.total, b.now().Sub(b.start), b.name, b.cols()))
+	b.shown = true
+}
+
+func (b *queryBar) printf(format string, args ...any) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.shown {
+		fmt.Fprint(b.out, eraseLine)
+	}
+	fmt.Fprintf(b.out, "... "+format+"\n", args...)
+	if b.shown {
+		b.draw()
+	}
+}
+
+func (b *queryBar) finish() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.shown {
+		return
+	}
+	fmt.Fprintf(b.out, eraseLine+"... %d queries in %.1fs\n", b.done, b.now().Sub(b.start).Seconds())
+	b.shown = false
+	b.start, b.done, b.total = time.Time{}, 0, 0
+}
+
+// barLine is the bar for done of total queries, shorter than width so the
+// terminal never wraps it: "... querying [████░░░░] 12/52  3.4s  memory".
+func barLine(done, total int, elapsed time.Duration, name string, width int) string {
+	count := fmt.Sprintf(" %d/%d  %.1fs", done, total, elapsed.Seconds())
+	room := width - 1 - len([]rune("... querying []")) - len([]rune(count))
+	cells := min(30, room)
+	bar := ""
+	if cells >= 4 {
+		filled := 0
+		if total > 0 {
+			filled = min(cells*done/total, cells)
+		}
+		bar = " [" + strings.Repeat("█", filled) + strings.Repeat("░", cells-filled) + "]"
+	}
+	line := "... querying" + bar + count
+	if name != "" {
+		line += "  " + name
+	}
+	if r := []rune(line); len(r) > width-1 {
+		line = string(r[:max(width-1, 0)])
+	}
+	return line
 }
 
 func scopeName(namespaces []string) string {

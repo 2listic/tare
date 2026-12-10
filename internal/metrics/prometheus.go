@@ -39,6 +39,9 @@ type Prom struct {
 	// same window.
 	Now time.Time
 	// Progress, when set, is told about each prefetched query as it finishes.
+	// done and total count the whole run: a batch adds its queries to total
+	// when it starts, so total can grow while done climbs. Calls never
+	// overlap.
 	Progress func(done, total int, name string, took time.Duration)
 
 	// Cache, when set, answers the queries that merge exactly from per-day
@@ -47,6 +50,9 @@ type Prom struct {
 
 	mu      sync.Mutex
 	pending map[fetchKey]*call
+
+	progressMu          sync.Mutex
+	progressDone, total int // Progress counts, run-wide
 }
 
 // New builds a source over any transport.
