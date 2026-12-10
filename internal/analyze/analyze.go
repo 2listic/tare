@@ -43,6 +43,34 @@ func ReportOrder() []Verdict {
 	return []Verdict{Conflicted, Saturated, Leaking, Blocked, Idle, Unverified, Waste, Unset, Healthy, NoData}
 }
 
+// VerdictMeaning is what a verdict tells the reader, in one or two sentences.
+// The TUI help shows it as the verdict legend.
+func VerdictMeaning(v Verdict) string {
+	switch v {
+	case Conflicted:
+		return "Another controller (a VPA in Auto mode) already manages these fields; no recommendation."
+	case Saturated:
+		return "Starved of CPU, or OOMKilled. Do not shrink; possibly grow."
+	case Leaking:
+		return "Memory grows without bound. Sizing cannot fix it, so no recommendation is given."
+	case Blocked:
+		return "A runtime ceiling makes sizing meaningless until it is resolved."
+	case Idle:
+		return "No measurable work all window. The saving is deletion, not resizing."
+	case Unverified:
+		return "A reduction is possible but cannot be shown safe: no usable saturation signal, the container kept restarting, or a CPU wait run nothing explains."
+	case Waste:
+		return "Requests far more than it uses (p95 usage under 40% of the request) and a reduction is shown safe."
+	case Unset:
+		return "No requests and no limits. The recommendation is a starting point, not a reduction."
+	case Healthy:
+		return "Sized about right."
+	case NoData:
+		return "No metrics for this container in the window."
+	}
+	return ""
+}
+
 // Confidence reflects how much evidence stands behind a recommendation. It is
 // a first-class output: most clusters retain about 15 days of Prometheus data,
 // and many containers are far younger than that.

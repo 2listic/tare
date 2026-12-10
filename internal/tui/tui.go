@@ -49,6 +49,9 @@ type tuiModel struct {
 	focus    codeFocus // the selected code of the cursor row, if any
 	hits     []tuiHit  // what each screen line of the last frame shows, for clicks
 
+	help       bool // the help screen ('?') replaces the list
+	helpOffset int  // first help line on screen
+
 	usage     func(analyze.Finding) (cpu, mem metrics.Series, err error)
 	usageNote string // why there is no plot, when usage is nil
 	pending   int    // row whose usage is fetched after the next frame, -1 for none
@@ -185,6 +188,17 @@ func (m *tuiModel) lines(width, height int) []string {
 		body = 1
 	}
 
+	if m.help {
+		// The column titles belong to the list, not to the help.
+		head = head[:len(head)-1]
+		m.hits = make([]tuiHit, height)
+		for i := range m.hits {
+			m.hits[i] = tuiHit{row: -1}
+		}
+		out := append(head, m.helpBody(width, body+1)...)
+		return append(out, foot...)
+	}
+
 	// Build the body as a flat list of (rowIndex, text) so an expanded row's
 	// evidence scrolls with it rather than being a separate pane that can
 	// disagree with the selection.
@@ -309,6 +323,9 @@ func (m *tuiModel) footer(width int, vis []int) []string {
 		focused = code >= 0
 	}
 	keys := m.footerKeys(width, n, focused)
+	if m.help {
+		keys = " ↑↓ scroll  ? esc close  q quit"
+	}
 	if m.scanning {
 		keys = " typing a filter — ⏎ accept, esc cancel" + fmt.Sprintf("   (%d shown)", n)
 	}
@@ -471,6 +488,13 @@ func (m *tuiModel) plotLines(ri, width int) []string {
 func (m *tuiModel) key(b []byte) bool {
 	vis := m.visible()
 
+	if isMouse(b) && m.help {
+		m.helpMouse(b)
+		return false
+	}
+	if m.help {
+		return m.helpKey(b)
+	}
 	if isMouse(b) {
 		if !m.scanning {
 			m.mouse(b)
@@ -543,6 +567,8 @@ func (m *tuiModel) key(b []byte) bool {
 			}
 		}
 		m.toggleRow(vis)
+	case '?':
+		m.help, m.helpOffset = true, 0
 	case '/':
 		m.scanning, m.search = true, ""
 	case 'a':

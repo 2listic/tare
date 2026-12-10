@@ -189,9 +189,10 @@ func explainLines(t codeToken, width int) []string {
 func (m *tuiModel) footerKeys(width, n int, focused bool) string {
 	shown := fmt.Sprintf("   (%d shown)", n)
 	variants := []string{
-		" ↑↓ move  ⏎ open  ←→ codes  / search  a s w i l u filter  q quit",
-		" ↑↓ move  ⏎ open  ←→ codes  / search  q quit",
-		" ↑↓ ⏎ ←→ codes  / search  q quit",
+		" ↑↓ move  ⏎ open  ←→ codes  / search  a s w i l u filter  ? help  q quit",
+		" ↑↓ move  ⏎ open  ←→ codes  / search  ? help  q quit",
+		" ↑↓ ⏎ ←→ codes  / search  ? help  q quit",
+		" ↑↓ ⏎ ←→  ? help  q quit",
 	}
 	if focused {
 		variants = []string{

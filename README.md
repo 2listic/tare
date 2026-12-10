@@ -58,7 +58,7 @@ kubectl tare report --explain                  # the sentence behind every code
 kubectl tare report -o wide                    # every section: evidence, totals, nodes, commitment
 kubectl tare report -o patch > fix.sh          # kubectl patch commands to review and run
 kubectl tare report -o html > report.html      # one self-contained file for whoever approves
-kubectl tare report -o tui                     # browse findings, with per-row CPU/memory plots
+kubectl tare report -o tui                     # browse findings, with per-row CPU/memory plots; ? shows the keys and what each verdict means
 kubectl tare report -o json                    # raw numbers, for a pipeline
 kubectl tare report --redact                   # hash every name before sending it out
 kubectl tare report --demo                     # simulated workloads, real analyzer, no cluster
