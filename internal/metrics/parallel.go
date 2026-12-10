@@ -30,8 +30,8 @@ const DefaultConcurrency = 6
 // The answers are the same as a sequential run's because every request of a
 // run is evaluated at one pinned time (Prom.Now) and a request's answer does
 // not depend on when it was sent. A batch lives only as long as the function
-// that started it: release forgets every answer. Across runs, only the final
-// days of the queries daycache.go can merge exactly are kept, on disk.
+// that started it: release forgets every answer, and nothing is kept between
+// runs.
 
 // job is one request of a batch: an instant query, or a range query when step
 // is set. The key is what query and queryRangeSeries look the answer up by.
@@ -93,8 +93,7 @@ func (p *Prom) evalTime() string {
 	return strconv.FormatFloat(float64(p.now().UnixMilli())/1000, 'f', 3, 64)
 }
 
-// task is one request a worker sends. A job is one task, or one per piece
-// when the per-day cache cuts it (see daycache.go).
+// task is one request a worker sends: one per job.
 type task struct {
 	name string
 	run  func(ctx context.Context)
@@ -137,10 +136,6 @@ func (p *Prom) prefetch(jobs ...job) (release func()) {
 				c.series, c.err = p.rangeQuery(ctx, j.key)
 				close(c.done)
 			}})
-			continue
-		}
-		if pl, ok := p.planShards(j.key.expr); ok {
-			tasks = append(tasks, p.shardTasks(j.name, j.key.expr, pl, c)...)
 			continue
 		}
 		tasks = append(tasks, task{j.name, func(ctx context.Context) {

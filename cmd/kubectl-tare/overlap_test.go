@@ -104,7 +104,7 @@ func slowProm(t *testing.T, tl *timeline) *httptest.Server {
 }
 
 func gatherOptions(promURL string) *options {
-	return &options{promURL: promURL, window: 7 * 24 * time.Hour, promConcurrency: 6, timeout: time.Minute, noCache: true, all: true}
+	return &options{promURL: promURL, window: 7 * 24 * time.Hour, promConcurrency: 6, timeout: time.Minute, all: true}
 }
 
 // Kubernetes discovery and Prometheus run at the same time: the window probe

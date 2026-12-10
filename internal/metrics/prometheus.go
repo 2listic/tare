@@ -44,10 +44,6 @@ type Prom struct {
 	// overlap.
 	Progress func(done, total int, name string, took time.Duration)
 
-	// Cache, when set, answers the queries that merge exactly from per-day
-	// pieces, keeping the final days on disk; see daycache.go.
-	Cache *DayCache
-
 	mu      sync.Mutex
 	pending map[fetchKey]*call
 
@@ -99,17 +95,10 @@ func (p *Prom) query(expr string) ([]sample, error) {
 	if c := p.prefetched(k); c != nil {
 		return c.samples, c.err
 	}
-	if _, ok := p.planShards(expr); ok {
-		// A batch of one, so the pieces go out in parallel and are cached.
-		defer p.prefetch(instantJob("query", expr))()
-		c := p.prefetched(k)
-		return c.samples, c.err
-	}
 	return p.instantQuery(p.ctx(), expr)
 }
 
-// instantQuery asks expr at the run's evaluation time, the whole window at
-// once.
+// instantQuery asks expr at the run's evaluation time.
 func (p *Prom) instantQuery(ctx context.Context, expr string) ([]sample, error) {
 	raw, err := p.instantRaw(ctx, expr, p.evalTime())
 	if err != nil {
@@ -133,7 +122,7 @@ func measured(raw []sample) []sample {
 }
 
 // instantRaw asks expr at time at and returns every value as sent, NaN and
-// ±Inf included: a piece of a window is merged before it is filtered.
+// ±Inf included; instantQuery filters them.
 func (p *Prom) instantRaw(ctx context.Context, expr, at string) ([]sample, error) {
 	body, err := p.transport.Get(ctx, "/api/v1/query", url.Values{"query": {expr}, "time": {at}})
 	if err != nil {

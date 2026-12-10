@@ -155,7 +155,7 @@ func TestPrefetchGivesIdenticalResults(t *testing.T) {
 	speculative := func(e string) bool {
 		return strings.Contains(e, "tare_agent_") || slices.Contains(exprs(cpuWaitQueries(selector([]string{"ns"}), "", window)), e)
 	}
-	for name, respond := range cacheFixtures() {
+	for name, respond := range queryFixtures() {
 		t.Run(name, func(t *testing.T) {
 			p0, f0, obs0, nodes0, vms0, err0 := run(t, respond, false)
 			p1, f1, obs1, nodes1, vms1, err1 := run(t, respond, true)
@@ -190,5 +190,30 @@ func TestPrefetchGivesIdenticalResults(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// queryFixtures are clusters the batch must answer exactly as one query at a
+// time does: each agent and PSI combination, failing signals, VMs and nodes.
+func queryFixtures() map[string]func(string) (string, int) {
+	failing := func(match string, next func(string) (string, int)) func(string) (string, int) {
+		return func(expr string) (string, int) {
+			if strings.Contains(expr, match) {
+				return `{"status":"error","error":"boom"}`, 400
+			}
+			return next(expr)
+		}
+	}
+	healthy := agentCluster{agent: true, normal: 0.1, stretches: 100, candidates: []float64{0.15, 0.2, 0.5, 1.3}}
+	return map[string]func(string) (string, int){
+		"agent":                healthy.respond,
+		"no agent, PSI":        agentCluster{psi: true}.respond,
+		"no agent, no PSI":     agentCluster{}.respond,
+		"optional query fails": failing("container_oom_events_total", healthy.respond),
+		"required query fails": failing("max_over_time(container_memory_working_set_bytes", healthy.respond),
+		"cpu-wait query fails": failing("min_over_time(timestamp((sum by", healthy.respond),
+		"all signals":          func(string) (string, int) { return vector("app", 1.5), 200 },
+		"VMs":                  func(string) (string, int) { return vmVector(dbVMI, 2), 200 },
+		"nodes":                func(string) (string, int) { return instanceVector(map[string]float64{"10.0.0.1:9100": 0.3}), 200 },
 	}
 }

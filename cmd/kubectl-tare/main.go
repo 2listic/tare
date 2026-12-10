@@ -36,7 +36,6 @@ type options struct {
 	window, timeout                          time.Duration
 	top, promConcurrency                     int
 	bySavings, all, explain, demo, redact    bool
-	refresh, noCache                         bool
 	showVersion                              bool
 	nodeWatts                                float64
 	gridIntensity                            string
@@ -65,8 +64,6 @@ func defineFlags(fs *flag.FlagSet) *options {
 	fs.BoolVar(&o.demo, "demo", false, "report on simulated workloads instead of a cluster, so the output can be seen without Kubernetes or Prometheus")
 	fs.DurationVar(&o.timeout, "timeout", 10*time.Minute, "give up after this long. A cluster-wide run on a large cluster is mostly waiting for the API server and Prometheus")
 	fs.IntVar(&o.promConcurrency, "prom-concurrency", metrics.DefaultConcurrency, "how many Prometheus queries to run at once. Every query is evaluated at the same instant, so the report is the same at any setting; 1 runs them one after another")
-	fs.BoolVar(&o.refresh, "refresh", false, "ignore the on-disk query cache and rewrite it. Whole past days of the max and min queries are kept under the user cache directory (tare/), so a later run asks Prometheus only for the newest day and the window's partial first day; the answers are the same either way")
-	fs.BoolVar(&o.noCache, "no-cache", false, "neither read nor write the on-disk query cache: every query asks Prometheus for the whole window, as before")
 	fs.BoolVar(&o.redact, "redact", false, "replace namespace, workload, container and node names with stable hashes, so a report can be sent to someone who should not see them. The hash is stable, not secret: a guessed name can be confirmed")
 	fs.BoolVar(&o.showVersion, "version", false, "print the version and exit")
 	// -n is what people actually type, and kubectl has trained them to.
@@ -295,11 +292,6 @@ func gather(ctx context.Context, kc *discover.Client, o *options, namespaces []s
 		prom, _ = src.(*metrics.Prom)
 		if prom != nil {
 			prom.Concurrency, prom.Progress = o.promConcurrency, queryProgress
-			endpoint := src.Describe()
-			if o.promURL == "" && kc.Server != "" {
-				endpoint += " via " + kc.Server
-			}
-			prom.Cache = dayCache(o, endpoint)
 		}
 		g.window, g.windowNote = resolveWindow(src, namespaces, o.window)
 		if prom != nil {
@@ -354,18 +346,6 @@ func gather(ctx context.Context, kc *discover.Client, o *options, namespaces []s
 	g.nodeUtil = observeNodes(src, g.inv, g.window)
 	g.vms = observeVMs(src, g.containers, namespaces, g.window)
 	return g, nil
-}
-
-// dayCache is the per-day query cache the flags ask for, or nil.
-func dayCache(o *options, endpoint string) *metrics.DayCache {
-	if o.noCache {
-		return nil
-	}
-	dir, err := metrics.DefaultCacheDir()
-	if err != nil {
-		return nil
-	}
-	return &metrics.DayCache{Dir: dir, Endpoint: endpoint, Refresh: o.refresh}
 }
 
 // resolveWindow asks for a window that exists. Confidence is driven by sample
