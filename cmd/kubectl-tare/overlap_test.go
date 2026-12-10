@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -199,36 +201,47 @@ func TestGatherKeepsTheFirstError(t *testing.T) {
 	}
 }
 
-func TestCacheFlags(t *testing.T) {
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+// tare keeps nothing on disk between runs: the per-day query cache was
+// removed (it only sped up queries that were already fast), so its flags are
+// unknown and a report leaves the user cache directory empty.
+func TestNoQueryCache(t *testing.T) {
+	cacheHome := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cacheHome)
 	t.Setenv("HOME", t.TempDir())
-	fs := flag.NewFlagSet("t", flag.ContinueOnError)
-	o := defineFlags(fs)
-	if err := fs.Parse(nil); err != nil {
-		t.Fatal(err)
-	}
-	c := dayCache(o, "http://prom:9090")
-	if c == nil || c.Refresh || filepath.Base(c.Dir) != "tare" || c.Endpoint != "http://prom:9090" {
-		t.Fatalf("default cache: %+v", c)
-	}
-	if err := fs.Parse([]string{"--refresh"}); err != nil {
-		t.Fatal(err)
-	}
-	if c := dayCache(o, "x"); c == nil || !c.Refresh {
-		t.Errorf("--refresh: %+v", c)
-	}
-	if err := fs.Parse([]string{"--no-cache"}); err != nil {
-		t.Fatal(err)
-	}
-	if c := dayCache(o, "x"); c != nil {
-		t.Errorf("--no-cache still caches: %+v", c)
+	for _, f := range []string{"--refresh", "--no-cache"} {
+		fs := flag.NewFlagSet("t", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		defineFlags(fs)
+		if err := fs.Parse([]string{f}); err == nil {
+			t.Errorf("%s is still a flag", f)
+		}
 	}
 	for _, cmd := range []string{"report", "diff"} {
 		out := helpOutput(t, cmd, "--help")
 		for _, f := range []string{"  -refresh", "  -no-cache"} {
-			if !strings.Contains(out, f) {
-				t.Errorf("%s help does not list %s", cmd, f)
+			if strings.Contains(out, f) {
+				t.Errorf("%s help still lists %s", cmd, f)
 			}
 		}
+	}
+
+	var tl timeline
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	o := defineFlags(fs)
+	if err := fs.Parse([]string{"--prometheus", slowProm(t, &tl).URL, "--window", "7d", "--all-namespaces"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gather(context.Background(), discover.NewWithClientset(replayLab()), o, nil); err != nil {
+		t.Fatal(err)
+	}
+	var files []string
+	filepath.WalkDir(cacheHome, func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if len(files) > 0 {
+		t.Errorf("a report wrote %d files under the cache directory, e.g. %s", len(files), files[0])
 	}
 }
