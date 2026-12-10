@@ -115,7 +115,8 @@ what it lost; `kubectl tare check` tells you which.
   lowered on the guest's own report (balloon driver), vCPU counts are advice
   only, and a VM sized by an instancetype or managed by a VirtualMachinePool or
   VirtualMachineInstanceReplicaSet is not patched. Review every VM change by
-  hand. See `DICTIONARY.md` (KubeVirt VMs).
+  hand. `kubectl tare report --explain` prints what each VM evidence code
+  (`VM_*`) means.
 
 ## Development
 
