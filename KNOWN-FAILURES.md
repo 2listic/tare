@@ -1699,8 +1699,9 @@ history, and every rollout starts new pods. Such a workload is UNVERIFIED with
 `CPU_WAIT_SHORT_HISTORY` however long the window: safe, and the agent is of no
 use to it. A normal per workload, pooled across its pods, is not the free fix
 it looks like. PromQL cannot take one quantile over time and series at once,
-so the stretches would be fetched and pooled in Go, and that is nearly every
-busy stretch rather than the candidates `stalledCandidatesExpr` keeps small. A
+so the stretches would be pooled in Go; fetching them is no longer the
+obstacle, since the rule already computes from every stretch of every
+container (`reduceCPUWait`). A
 rollout runs new code, whose normal may differ: pooled with the old version's,
 a new version that simply waits more per second run reads as stalled, or hides
 a real stall. It changes the rule for replicas side by side, not only for
