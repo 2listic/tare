@@ -82,13 +82,19 @@ func repeat(s WaitStretch, n int) []WaitStretch {
 }
 
 // The quantile is PromQL's, interpolated, so the Go reference and the query
-// give the same normal.
+// give the same normal; TestCPUWaitFromSeriesMatchesPromQL checks the bits.
 func TestInterpolatedQuantileMatchesPromQL(t *testing.T) {
 	if got := interpolatedQuantile([]float64{4, 1, 3, 2}, 0.1); math.Abs(got-1.3) > 1e-9 {
 		t.Errorf("p10 of 1..4 = %v, want 1.3", got)
 	}
 	if got := interpolatedQuantile([]float64{7}, 0.5); got != 7 {
 		t.Errorf("median of one value = %v", got)
+	}
+	// Prometheus weighs the two neighbours, lo*(1-w) + hi*w; lo + w*(hi-lo)
+	// is the same number on paper and not always in float64.
+	lo, hi, w := 0.1, 0.7, 0.1 // variables: Go folds constant arithmetic exactly
+	if got, want := interpolatedQuantile([]float64{hi, lo}, 0.1), float64(lo*(1-w))+float64(hi*w); got != want {
+		t.Errorf("p10 of 0.1, 0.7 = %v, want PromQL's %v", got, want)
 	}
 }
 
@@ -109,33 +115,79 @@ func TestCPUWaitJoinShape(t *testing.T) {
 	if !strings.Contains(wait, "on (id) group_left (namespace,pod,container)") {
 		t.Errorf("join must be on id: %s", wait)
 	}
-	for _, e := range append([]string{stalledCandidatesExpr("", "")}, exprs(cpuWaitQueries("", "", 24*time.Hour))...) {
+	w, r, u := cpuWaitExprs("", "")
+	for _, e := range []string{w, r, u, cpuWaitMeanExpr("", "", 24*time.Hour)} {
 		if strings.Count(e, "(") != strings.Count(e, ")") || strings.Count(e, "{") != strings.Count(e, "}") {
 			t.Errorf("unbalanced: %s", truncate(e))
 		}
 	}
 }
 
-func exprs(qs []cpuWaitQuery) []string {
-	out := make([]string, len(qs))
-	for i, q := range qs {
-		out[i] = q.expr
-	}
-	return out
-}
+// fixtureStart is the fake clusters' first 5-minute stretch, on a step of
+// the rule as Prometheus' would be.
+const fixtureStart = 1699999800
+
+// fixtureUsage is container "app"'s usage in the fake agent cluster at every
+// stretch, in cores. A power of two: a slowdown s is a wait of exactly
+// s*fixtureUsage, and the rule's division gives s back exactly.
+const fixtureUsage = 1.0 / 16
+
+// fixtureCoverage is the share of app's CPU time the fake agent saw.
+const fixtureCoverage = 0.75
 
 // agentCluster fakes a Prometheus with tare-agent. psi says whether the
-// kubelet exports PSI; candidates are the stalled-candidate slowdowns of
-// container "app"; unknownLayout names an agent that fails a self-check.
+// kubelet exports PSI; unknownLayout names an agent that fails a self-check.
+// Container "app" ran at fixtureUsage for stretches stretches: candidates are
+// its slowdowns at steps (one after another from the first when steps is
+// nil), and normal its slowdown at every other stretch. A quiet stretch waits
+// under the idle floor for normal < 0.16, so it is not a candidate, as on a
+// real cluster.
 type agentCluster struct {
 	agent, psi    bool
 	unknownLayout string
 	normal        float64
 	stretches     int
 	candidates    []float64
-	// steps places the candidates, in 5-minute steps from the start; nil
-	// means one after another.
-	steps []int
+	steps         []int
+}
+
+// slowdowns is app's slowdown at each stretch from fixtureStart.
+func (c agentCluster) slowdowns() []float64 {
+	n := c.stretches
+	for i := range c.candidates {
+		n = max(n, c.step(i)+1)
+	}
+	out := make([]float64, n)
+	for i := range out {
+		out[i] = c.normal
+	}
+	for i, v := range c.candidates {
+		out[c.step(i)] = v
+	}
+	return out
+}
+
+func (c agentCluster) step(i int) int {
+	if c.steps != nil {
+		return c.steps[i]
+	}
+	return i
+}
+
+// now is a pinned time just after app's last stretch, so that a window as
+// long as its stretches covers them all.
+func (c agentCluster) now() time.Time {
+	return time.Unix(fixtureStart+300*int64(max(len(c.slowdowns()), 1)-1), 123e6)
+}
+
+// series is app's wait, run or usage at each stretch.
+func (c agentCluster) series(f func(slowdown float64) float64) string {
+	s := c.slowdowns()
+	vals := make([]float64, len(s))
+	for i, v := range s {
+		vals[i] = f(v)
+	}
+	return matrix("app", vals, nil)
 }
 
 func (c agentCluster) respond(expr string) (string, int) {
@@ -152,18 +204,14 @@ func (c agentCluster) respond(expr string) (string, int) {
 		return labelled(map[string]string{"instance": c.unknownLayout}, 1), 200
 	case strings.Contains(expr, "tare_agent_"):
 		return emptyVector, 200
-	case strings.Contains(expr, " or ("): // the stalled candidates, a range query
-		return matrix("app", c.candidates, c.steps), 200
-	case strings.Contains(expr, "count_over_time((sum by (namespace,pod,container) (sum by (id)"):
-		return vector("app", float64(c.stretches)), 200
-	case strings.Contains(expr, "min_over_time(timestamp("):
-		return vector("app", 1700000000), 200
-	case strings.Contains(expr, "max_over_time(timestamp("):
-		return vector("app", float64(1700000000+300*max(c.stretches-1, 0))), 200
-	case strings.Contains(expr, "quantile_over_time(0.1,"):
-		return vector("app", c.normal), 200
-	case strings.Contains(expr, "quantile_over_time(0.5, (sum by (namespace,pod,container) (sum by (id) (rate(tare_cpu_run"):
-		return vector("app", 0.8), 200
+	case strings.HasPrefix(expr, "sum by (namespace,pod,container) (sum by (id) (rate(tare_cpu_wait_seconds_total"): // W
+		return c.series(func(s float64) float64 { return s * fixtureUsage }), 200
+	case strings.HasPrefix(expr, "sum by (namespace,pod,container) (sum by (id) (rate(tare_cpu_run_seconds_total"): // R
+		return c.series(func(float64) float64 { return fixtureCoverage * fixtureUsage }), 200
+	case strings.HasPrefix(expr, "sum by (namespace,pod,container) (max by (id,namespace,pod,container) (rate(container_cpu_usage_seconds_total"): // U
+		return c.series(func(float64) float64 { return fixtureUsage }), 200
+	case strings.Contains(expr, "avg_over_time(sum by (namespace,pod,container) (sum by (id) (rate(tare_cpu_wait"): // the mean
+		return vector("app", 0.01), 200
 	case strings.Contains(expr, "container_pressure_cpu_waiting") && !c.psi:
 		return emptyVector, 200
 	}
@@ -187,7 +235,7 @@ func matrix(container string, values []float64, steps []int) string {
 		if steps != nil {
 			step = steps[i]
 		}
-		pts[i] = []any{1700000000 + 300*step, formatFloat(v)}
+		pts[i] = []any{fixtureStart + 300*step, formatFloat(v)}
 	}
 	b, _ := json.Marshal(map[string]any{
 		"status": "success",
@@ -212,13 +260,14 @@ func healthOf(p *Prom, s Signal) []SignalHealth {
 }
 
 // The stalled share is the candidates at or above the container's own
-// threshold, over every stretch: here normal 0.1, so 0.2 and up counts.
+// threshold, over every stretch: here normal 0.125, so 0.25 and up counts.
 func TestObserveCPUWait(t *testing.T) {
-	c := agentCluster{agent: true, normal: 0.1, stretches: 100, candidates: []float64{0.15, 0.2, 0.5, 1.3}}
+	c := agentCluster{agent: true, normal: 0.125, stretches: 100, candidates: []float64{0.1875, 0.3125, 0.5, 1.5}}
 	f := newFakeProm(c.respond)
 	defer f.Close()
 
 	p := NewProm(f.URL)
+	p.Now = c.now()
 	obs, err := p.Observe([]string{"ns"}, 7*24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
@@ -228,14 +277,17 @@ func TestObserveCPUWait(t *testing.T) {
 		t.Fatal("CPU wait not marked")
 	}
 	w := o.CPUWait
-	if w.Stretches != 100 || !w.HasNormal || w.Normal != 0.1 || !w.Busy || w.Coverage != 0.8 {
+	if w.Stretches != 100 || !w.HasNormal || math.Abs(w.Normal-0.125) > 1e-12 || !w.Busy || w.Coverage != fixtureCoverage || w.Mean != 0.01 {
 		t.Errorf("summary = %+v", w)
 	}
+	if w.first != fixtureStart || w.last != fixtureStart+99*300 {
+		t.Errorf("first, last = %d, %d, want the first and the 100th stretch", w.first, w.last)
+	}
 	if math.Abs(w.Stalled-0.03) > 1e-9 {
-		t.Errorf("stalled = %v, want 0.03 (0.2, 0.5 and 1.3 of 100 stretches)", w.Stalled)
+		t.Errorf("stalled = %v, want 0.03 (0.3125, 0.5 and 1.5 of 100 stretches)", w.Stalled)
 	}
 	if w.LongestRun != 3 {
-		t.Errorf("longest run = %d, want 3 (0.2, 0.5, 1.3 in consecutive steps)", w.LongestRun)
+		t.Errorf("longest run = %d, want 3 (0.3125, 0.5, 1.5 in consecutive steps)", w.LongestRun)
 	}
 	for _, h := range healthOf(p, SigCPUWait) {
 		if !h.OK() {
@@ -244,15 +296,17 @@ func TestObserveCPUWait(t *testing.T) {
 	}
 }
 
-// Only candidates come back from the range query, so a run is broken by a
-// missing step as much as by a candidate under the container's threshold.
+// A run is broken by a stretch that is not a candidate (step 2, quiet) as
+// much as by a candidate under the container's threshold (step 5).
 func TestObserveCPUWaitLongestRun(t *testing.T) {
-	c := agentCluster{agent: true, normal: 0.1, stretches: 100,
-		candidates: []float64{0.5, 0.5, 0.5, 0.5, 0.15, 0.5, 0.5},
+	c := agentCluster{agent: true, normal: 0.125, stretches: 100,
+		candidates: []float64{0.5, 0.5, 0.5, 0.5, 0.1875, 0.5, 0.5},
 		steps:      []int{0, 1, 3, 4, 5, 6, 7}}
 	f := newFakeProm(c.respond)
 	defer f.Close()
-	obs, err := NewProm(f.URL).Observe([]string{"ns"}, 7*24*time.Hour)
+	p := NewProm(f.URL)
+	p.Now = c.now()
+	obs, err := p.Observe([]string{"ns"}, 7*24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,35 +315,34 @@ func TestObserveCPUWaitLongestRun(t *testing.T) {
 	}
 }
 
-// Without a normal only the ceiling applies.
+// A container that never waited the normal's floor has no normal, and
+// nothing stalled: a candidate waits at least the idle floor, above it.
 func TestObserveCPUWaitWithoutNormal(t *testing.T) {
-	c := agentCluster{agent: true, stretches: 10, candidates: []float64{0.5, 1.0}}
-	f := newFakeProm(func(expr string) (string, int) {
-		if strings.Contains(expr, "quantile_over_time(0.1,") {
-			return emptyVector, 200
-		}
-		return c.respond(expr)
-	})
+	c := agentCluster{agent: true, normal: 0.008, stretches: 10} // waits 0.0005 s/s
+	f := newFakeProm(c.respond)
 	defer f.Close()
 
-	obs, err := NewProm(f.URL).Observe([]string{"ns"}, 24*time.Hour)
+	p := NewProm(f.URL)
+	p.Now = c.now()
+	obs, err := p.Observe([]string{"ns"}, 24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
 	w := obs[Key{Namespace: "ns", Pod: "p-0", Container: "app"}].CPUWait
-	if w.HasNormal || math.Abs(w.Stalled-0.1) > 1e-9 {
-		t.Errorf("want only the ceiling stretch stalled, got %+v", w)
+	if w.HasNormal || w.Stalled != 0 || w.Stretches != 10 || !w.Busy {
+		t.Errorf("want 10 stretches, no normal, nothing stalled, got %+v", w)
 	}
 }
 
 // An agent failing its self-checks is left out of every CPU wait query, and
 // the report header says which node and why.
 func TestFailingAgentIsExcluded(t *testing.T) {
-	c := agentCluster{agent: true, unknownLayout: "10.0.0.7:9105", normal: 0.1, stretches: 50}
+	c := agentCluster{agent: true, unknownLayout: "10.0.0.7:9105", normal: 0.125, stretches: 50}
 	f := newFakeProm(c.respond)
 	defer f.Close()
 
 	p := NewProm(f.URL)
+	p.Now = c.now()
 	if _, err := p.Observe(nil, 24*time.Hour); err != nil {
 		t.Fatal(err)
 	}

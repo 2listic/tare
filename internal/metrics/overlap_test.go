@@ -108,7 +108,7 @@ func TestOnePrefetchPutsEveryBatchInFlight(t *testing.T) {
 
 	sel := selector([]string{"ns"})
 	observeBatch := len(observeQueries(sel, window)) + len(restartQueries(sel, window))
-	biggest := max(observeBatch, len(cpuWaitQueries(sel, "", window)), len(nodeQueries(window)), 2)
+	biggest := max(observeBatch, len(cpuWaitJobs(sel, "", window, time.Time{}, time.Time{})), len(nodeQueries(window)), 2)
 	if peak := int(tr.peak.Load()); peak <= biggest {
 		t.Errorf("peak in flight %d, no more than the biggest single batch (%d)", peak, biggest)
 	}
@@ -117,7 +117,7 @@ func TestOnePrefetchPutsEveryBatchInFlight(t *testing.T) {
 		"attribution":       containsAny("kube_pod_owner", "kube_replicaset_owner"),
 		"node utilisation":  containsAny(`node_cpu_seconds_total{mode!="idle"}`),
 		"cpu-wait presence": func(e string) bool { return e == agentPresentExpr },
-		"cpu-wait set":      containsAny("count_over_time((sum by (namespace,pod,container) (sum by (id)"),
+		"cpu-wait set":      containsAny("rate(tare_cpu_wait_seconds_total"),
 	} {
 		if !tr.overlapping(isObserveP95, other) {
 			t.Errorf("the %s queries did not run while Observe's slowest query was in flight", name)
@@ -152,14 +152,15 @@ func TestPrefetchGivesIdenticalResults(t *testing.T) {
 		vms, _ := p.ObserveVMs([]string{"ns"}, window)
 		return p, f, obs, nodes, vms, nil
 	}
-	// Prefetch sends the CPU wait set and its range queries once the agent is
-	// found, before Observe knows whether an instant query fails; when one
-	// does, Observe stops there and never asks the rest.
-	cpuWaitRanges := []string{stalledCandidatesExpr(selector([]string{"ns"}), ""), nodeQueueExpr, nodeBusyExpr,
-		nodeMinutesExpr, waitedExpr(selector([]string{"ns"}), "")}
+	// Prefetch sends the CPU wait rule's requests and its node half once the
+	// agent is found, before Observe knows whether one of them fails; when
+	// one does, Observe stops there and never asks the rest.
+	var cpuWait []string
+	for _, j := range append(cpuWaitJobs(selector([]string{"ns"}), "", window, time.Time{}, time.Time{}), nodeRangeJobs(time.Time{}, time.Time{})...) {
+		cpuWait = append(cpuWait, j.key.expr)
+	}
 	speculative := func(e string) bool {
-		return strings.Contains(e, "tare_agent_") || slices.Contains(exprs(cpuWaitQueries(selector([]string{"ns"}), "", window)), e) ||
-			slices.Contains(cpuWaitRanges, e)
+		return strings.Contains(e, "tare_agent_") || slices.Contains(cpuWait, e)
 	}
 	for name, respond := range queryFixtures() {
 		t.Run(name, func(t *testing.T) {
@@ -220,7 +221,7 @@ func queryFixtures() map[string]func(string) (string, int) {
 		"no agent, no PSI":     agentCluster{}.respond,
 		"optional query fails": failing("container_oom_events_total", healthy.respond),
 		"required query fails": failing("max_over_time(container_memory_working_set_bytes", healthy.respond),
-		"cpu-wait query fails": failing("min_over_time(timestamp(sum by", healthy.respond),
+		"cpu-wait query fails": failing("rate(tare_cpu_run_seconds_total", healthy.respond),
 		"all signals":          func(string) (string, int) { return vector("app", 1.5), 200 },
 		"VMs":                  func(string) (string, int) { return vmVector(dbVMI, 2), 200 },
 		"nodes":                func(string) (string, int) { return instanceVector(map[string]float64{"10.0.0.1:9100": 0.3}), 200 },

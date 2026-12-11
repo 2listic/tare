@@ -122,17 +122,19 @@ func TestPrefetchSendsTheSlowestFirst(t *testing.T) {
 	}
 }
 
-// The CPU wait range queries do not depend on the instant ones' answers, so
-// they go out with them: after them, the stalled candidates (the slowest
-// query of the run) started last and ran alone.
-func TestCPUWaitRangeQueriesGoOutWithTheInstantOnes(t *testing.T) {
+// The node half of the CPU wait rule does not depend on the container half's
+// answers, so it goes out with it, not after it.
+func TestCPUWaitNodeQueriesGoOutWithTheSeries(t *testing.T) {
 	healthy := agentCluster{agent: true, normal: 0.1, stretches: 100, candidates: []float64{0.2, 0.5}}
 	f := newFakeProm(healthy.respond)
 	defer f.Close()
 	window := 7 * 24 * time.Hour
-	instants := exprs(cpuWaitQueries(selector([]string{"ns"}), "", window))
-	isRange := func(e string) bool { return strings.Contains(e, " or (") || e == nodeQueueExpr }
-	g := newGate(NewHTTPTransport(f.URL), func(e string) bool { return slices.Contains(instants, e) }, isRange, 2)
+	var containerHalf []string
+	for _, j := range cpuWaitJobs(selector([]string{"ns"}), "", window, time.Time{}, time.Time{}) {
+		containerHalf = append(containerHalf, j.key.expr)
+	}
+	g := newGate(NewHTTPTransport(f.URL), func(e string) bool { return slices.Contains(containerHalf, e) },
+		func(e string) bool { return e == nodeQueueExpr }, 1)
 	p := New(g)
 	p.Now = time.Unix(1700003000, 0)
 	p.SetPlacement(map[Key]Placement{{Namespace: "ns", Pod: "p-0", Container: "app"}: {NodeIP: "10.0.0.1"}})
@@ -143,7 +145,7 @@ func TestCPUWaitRangeQueriesGoOutWithTheInstantOnes(t *testing.T) {
 	}
 	release()
 	if g.timedOut.Load() {
-		t.Error("the stalled candidates and node range queries were sent only after the CPU wait instant queries were answered")
+		t.Error("the node range queries were sent only after W, R, U and the mean were answered")
 	}
 }
 

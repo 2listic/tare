@@ -87,18 +87,18 @@ func TestConcurrentQueriesGiveIdenticalResults(t *testing.T) {
 	}
 	healthy := agentCluster{agent: true, normal: 0.1, stretches: 100, candidates: []float64{0.15, 0.2, 0.5, 1.3}}
 	fixtures := map[string]func(string) (string, int){
-		"agent":                  healthy.respond,
-		"agent, gaps":            agentCluster{agent: true, normal: 0.1, stretches: 100, candidates: []float64{0.5, 0.5, 0.5, 0.5, 0.15, 0.5, 0.5}, steps: []int{0, 1, 3, 4, 5, 6, 7}}.respond,
-		"failing agent":          agentCluster{agent: true, unknownLayout: "10.0.0.7:9105", normal: 0.1, stretches: 50}.respond,
-		"no agent, PSI":          agentCluster{psi: true}.respond,
-		"no agent, no PSI":       agentCluster{}.respond,
-		"optional query fails":   failing("container_oom_events_total", healthy.respond),
-		"CPU wait query fails":   failing("quantile_over_time(0.1,", healthy.respond),
-		"candidates query fails": failing(" or (", healthy.respond),
-		"owner query fails":      failing("kube_replicaset_owner", healthy.respond),
-		"node query fails":       failing("node_cpu_seconds_total{mode!=\"idle\"}", healthy.respond),
-		"VM query fails":         failing("vcpu_delay", healthy.respond),
-		"all signals":            func(string) (string, int) { return vector("app", 1.5), 200 },
+		"agent":                 healthy.respond,
+		"agent, gaps":           agentCluster{agent: true, normal: 0.1, stretches: 100, candidates: []float64{0.5, 0.5, 0.5, 0.5, 0.15, 0.5, 0.5}, steps: []int{0, 1, 3, 4, 5, 6, 7}}.respond,
+		"failing agent":         agentCluster{agent: true, unknownLayout: "10.0.0.7:9105", normal: 0.1, stretches: 50}.respond,
+		"no agent, PSI":         agentCluster{psi: true}.respond,
+		"no agent, no PSI":      agentCluster{}.respond,
+		"optional query fails":  failing("container_oom_events_total", healthy.respond),
+		"CPU wait series fails": failing("rate(tare_cpu_run_seconds_total", healthy.respond),
+		"CPU wait mean fails":   failing("avg_over_time(sum by (namespace,pod,container) (sum by (id)", healthy.respond),
+		"owner query fails":     failing("kube_replicaset_owner", healthy.respond),
+		"node query fails":      failing("node_cpu_seconds_total{mode!=\"idle\"}", healthy.respond),
+		"VM query fails":        failing("vcpu_delay", healthy.respond),
+		"all signals":           func(string) (string, int) { return vector("app", 1.5), 200 },
 		"dead PSI": func(expr string) (string, int) {
 			if strings.Contains(expr, "pressure") {
 				return vector("app", 0), 200
