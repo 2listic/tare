@@ -1,9 +1,11 @@
 package metrics
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"regexp"
 	"sort"
@@ -278,17 +280,19 @@ func (r *runCounter) add(isStalled, confirmed, adjacent bool) {
 	}
 }
 
-// interpolatedQuantile is PromQL's quantile_over_time: linear interpolation
-// between the two nearest ranks.
+// interpolatedQuantile is PromQL's quantile_over_time, operation for
+// operation, so that it gives the same float64: the weighted average of the
+// two values around rank q*(n-1). The conversions keep the compiler from
+// fusing a multiply and an add, which Prometheus' amd64 builds do not do.
 func interpolatedQuantile(xs []float64, q float64) float64 {
 	s := append([]float64(nil), xs...)
 	sort.Float64s(s)
-	pos := q * float64(len(s)-1)
-	lo := int(pos)
-	if lo+1 >= len(s) {
-		return s[lo]
-	}
-	return s[lo] + (pos-float64(lo))*(s[lo+1]-s[lo])
+	n := float64(len(s))
+	rank := q * (n - 1)
+	lower := math.Max(0, math.Floor(rank))
+	upper := math.Min(n-1, lower+1)
+	weight := rank - math.Floor(rank)
+	return float64(s[int(lower)]*(1-weight)) + float64(s[int(upper)]*weight)
 }
 
 // cpuWaitExprs builds the per-container 5-minute series the rule is made of.
@@ -311,70 +315,6 @@ func cpuWaitExprs(sel, agentSel string) (wait, run, usage string) {
 	}
 	usage = fmt.Sprintf(`sum by (namespace,pod,container) (max by (id,namespace,pod,container) (rate(container_cpu_usage_seconds_total{%s}[5m])))`, sel)
 	return agent("tare_cpu_wait_seconds_total"), agent("tare_cpu_run_seconds_total"), usage
-}
-
-// cpuWaitQuery is one instant query of the CPU wait set.
-type cpuWaitQuery struct {
-	expr   string
-	assign func(c *CPUWait, v float64)
-}
-
-// cpuWaitQueries are the instant half of the rule: everything that is one
-// number per container over the window. Each is wrapped in the by-container
-// aggregate the Observe set uses, so every container query reads alike.
-func cpuWaitQueries(sel, agentSel string, window time.Duration) []cpuWaitQuery {
-	w, step := durationString(window), durationString(cpuWaitStep)
-	wait, run, usage := cpuWaitExprs(sel, agentSel)
-	busy := fmt.Sprintf(`(%s > %g)`, usage, slowdownMinUsage)
-	slowdown := fmt.Sprintf(`(%s / %s)`, wait, busy)
-	qs := []cpuWaitQuery{
-		{
-			expr:   fmt.Sprintf(`count_over_time((%s and %s)[%s:%s])`, wait, usage, w, step),
-			assign: func(c *CPUWait, v float64) { c.Stretches = int(v) },
-		},
-		{
-			expr:   fmt.Sprintf(`avg_over_time(%s[%s:%s])`, wait, w, step),
-			assign: func(c *CPUWait, v float64) { c.Mean = v },
-		},
-		{
-			expr: fmt.Sprintf(`quantile_over_time(%g, (%s and (%s >= %g))[%s:%s])`,
-				slowdownNormalQuantile, slowdown, wait, slowdownNormalMinWait, w, step),
-			assign: func(c *CPUWait, v float64) { c.Normal, c.HasNormal = v, true },
-		},
-		{
-			expr:   fmt.Sprintf(`quantile_over_time(0.5, (%s / %s)[%s:%s])`, run, busy, w, step),
-			assign: func(c *CPUWait, v float64) { c.Coverage, c.Busy = v, true },
-		},
-		{
-			expr:   fmt.Sprintf(`min_over_time(timestamp(%s and %s)[%s:%s])`, wait, usage, w, step),
-			assign: func(c *CPUWait, v float64) { c.first = int64(v) },
-		},
-		{
-			expr:   fmt.Sprintf(`max_over_time(timestamp(%s and %s)[%s:%s])`, wait, usage, w, step),
-			assign: func(c *CPUWait, v float64) { c.last = int64(v) },
-		},
-	}
-	for i := range qs {
-		qs[i].expr = fmt.Sprintf(`max by (namespace,pod,container) (%s)`, qs[i].expr)
-	}
-	return qs
-}
-
-// stalledCandidatesExpr is the range half of the rule. Whether a stretch is
-// stalled depends on the container's own normal, a different number for every
-// container, and PromQL cannot compare a subquery with that without the @
-// modifier, which not every backend has. So the stretches that could be
-// stalled are fetched and compared with the normal here.
-//
-// Only candidates come back: stretches at or above the idle floor, or at the
-// ceiling. Every other stretch is not stalled whatever the normal, and on a
-// healthy container that is nearly all of them, which keeps a seven-day range
-// query small. The value is the slowdown.
-func stalledCandidatesExpr(sel, agentSel string) string {
-	wait, _, usage := cpuWaitExprs(sel, agentSel)
-	slowdown := fmt.Sprintf(`(%s / (%s > %g))`, wait, usage, slowdownMinUsage)
-	return fmt.Sprintf(`max by (namespace,pod,container) ((%s and (%s >= %g)) or (%s >= %g))`,
-		slowdown, wait, slowdownIdleFloor, slowdown, slowdownCeiling)
 }
 
 // AgentNode is one tare-agent target and the self-checks it failed over the
@@ -487,41 +427,78 @@ func (p *Prom) observeCPUWait(out map[Key]*Observation, sel string, window time.
 		})
 	}
 
-	got := map[Key]*CPUWait{}
-	qs := cpuWaitQueries(sel, agentSel, window)
-	defer p.prefetch(instantJobs(qs, func(q cpuWaitQuery) (string, string) { return string(SigCPUWait), q.expr })...)()
-	for _, q := range qs {
-		samples, err := p.query(q.expr)
-		p.health = append(p.health, SignalHealth{Signal: SigCPUWait, Query: q.expr, Err: err, Series: len(samples)})
+	// W, R and U once each, and the mean; everything else is reduced from
+	// them here (cpuwait_series.go).
+	end := p.now().Truncate(cpuWaitStep)
+	start := end.Add(-window)
+	wait, run, usage := cpuWaitExprs(sel, agentSel)
+	defer p.prefetch(cpuWaitJobs(sel, agentSel, window, start, end)...)()
+	var series [3]map[Key][]point
+	for i, expr := range []string{wait, run, usage} {
+		pts, err := p.queryRangeByKey(expr, start, end, cpuWaitStep)
+		p.health = append(p.health, SignalHealth{Signal: SigCPUWait, Query: expr, Err: err, Series: len(pts)})
 		if err != nil {
 			return
 		}
-		for _, s := range samples {
-			k := keyOf(s.labels)
-			if out[k] == nil {
-				// No kubelet series of its own in this window: nothing else in
-				// the report knows the container, so neither does this.
-				continue
-			}
-			if got[k] == nil {
-				got[k] = &CPUWait{}
-			}
-			q.assign(got[k], s.value)
-		}
+		series[i] = pts
 	}
-
-	end := p.now().Truncate(cpuWaitStep)
-	start := end.Add(-window)
-	expr := stalledCandidatesExpr(sel, agentSel)
-	defer p.prefetch(p.cpuWaitRangeJobs(expr, sel, agentSel, start, end)...)()
-	candidates, err := p.queryRangeByKey(expr, start, end, cpuWaitStep)
-	// A healthy cluster has no candidates at all, which is an answer, not an
-	// absent signal: the series that counts here is the stretch count above.
-	p.health = append(p.health, SignalHealth{Signal: SigCPUWait, Query: expr, Err: err, Series: len(got)})
+	meanExpr := cpuWaitMeanExpr(sel, agentSel, window)
+	mean, err := p.query(meanExpr)
+	p.health = append(p.health, SignalHealth{Signal: SigCPUWait, Query: meanExpr, Err: err, Series: len(mean)})
 	if err != nil {
 		return
 	}
-	nodes := p.nodeStates(sel, agentSel, start, end)
+	a := reduceCPUWait(series[0], series[1], series[2], p.now(), window, start, end)
+
+	got := map[Key]*CPUWait{}
+	of := func(k Key) *CPUWait {
+		if out[k] == nil {
+			// No kubelet series of its own in this window: nothing else in
+			// the report knows the container, so neither does this.
+			return nil
+		}
+		if got[k] == nil {
+			got[k] = &CPUWait{}
+		}
+		return got[k]
+	}
+	for k, v := range a.stretches {
+		if c := of(k); c != nil {
+			c.Stretches = int(v)
+		}
+	}
+	for _, s := range mean {
+		if c := of(keyOf(s.labels)); c != nil {
+			c.Mean = s.value
+		}
+	}
+	for k, v := range a.normal {
+		if c := of(k); c != nil {
+			c.Normal, c.HasNormal = v, true
+		}
+	}
+	for k, v := range a.coverage {
+		if c := of(k); c != nil {
+			c.Coverage, c.Busy = v, true
+		}
+	}
+	for k, v := range a.first {
+		if c := of(k); c != nil {
+			c.first = int64(v)
+		}
+	}
+	for k, v := range a.last {
+		if c := of(k); c != nil {
+			c.last = int64(v)
+		}
+	}
+	candidates := a.candidates
+
+	var nodes nodeContext
+	if len(p.placement) > 0 {
+		defer p.prefetch(nodeRangeJobs(start, end)...)()
+		nodes = p.nodeStates(a.waited, start, end)
+	}
 	for k, c := range got {
 		if c.Stretches == 0 {
 			continue
@@ -599,17 +576,14 @@ const (
 // nodeContext is the node half of the rule over the window.
 type nodeContext struct {
 	queue, busy, minutes map[string]map[int64]float64 // node IP -> stretch end -> value
-	waited               map[Key]map[int64]bool       // stretches a container waited at least the idle floor
+	waited               map[Key]map[int64]bool       // stretches a container waited at least the idle floor; nil: unknown
 }
 
-// nodeStates reads the node half of the rule. Without placements there is
-// nothing to join it to, and it is not asked for. A failed or empty query is
-// no node context, never an idle node.
-func (p *Prom) nodeStates(sel, agentSel string, start, end time.Time) nodeContext {
-	nc := nodeContext{}
-	if len(p.placement) == 0 {
-		return nc
-	}
+// nodeStates reads the node half of the rule, for containers that have
+// placements; waited is what the container half found. A failed or empty
+// query is no node context, never an idle node.
+func (p *Prom) nodeStates(waited map[Key]map[int64]bool, start, end time.Time) nodeContext {
+	nc := nodeContext{waited: waited}
 	byIP := func(expr string) map[string]map[int64]float64 {
 		series, err := p.queryRangeSeries(expr, start, end, cpuWaitStep)
 		if err != nil {
@@ -631,23 +605,7 @@ func (p *Prom) nodeStates(sel, agentSel string, start, end time.Time) nodeContex
 		return out
 	}
 	nc.queue, nc.busy, nc.minutes = byIP(nodeQueueExpr), byIP(nodeBusyExpr), byIP(nodeMinutesExpr)
-	waited, err := p.queryRangeByKey(waitedExpr(sel, agentSel), start, end, cpuWaitStep)
-	if err == nil {
-		nc.waited = map[Key]map[int64]bool{}
-		for k, pts := range waited {
-			nc.waited[k] = map[int64]bool{}
-			for _, pt := range pts {
-				nc.waited[k][pt.t] = true
-			}
-		}
-	}
 	return nc
-}
-
-// waitedExpr is the stretches each container waited at least the idle floor.
-func waitedExpr(sel, agentSel string) string {
-	wait, _, _ := cpuWaitExprs(sel, agentSel)
-	return fmt.Sprintf(`max by (namespace,pod,container) (%s >= %g)`, wait, slowdownIdleFloor)
 }
 
 // of returns the state of a container's node at each stretch end.
@@ -739,7 +697,61 @@ func (p *Prom) queryRangeSeries(expr string, start, end time.Time, step time.Dur
 	return p.rangeQuery(p.ctx(), k)
 }
 
+// maxRangePoints is the most points per series Prometheus answers in one
+// range query; past it the query fails ("exceeded maximum resolution of
+// 11,000 points per timeseries"). At the rule's 5-minute step that is 38
+// days.
+const maxRangePoints = 11000
+
+// rangeQuery asks a range query, split into consecutive ranges of at most
+// maxRangePoints points when it has more. Every part starts a whole number of
+// steps after k.start, so the parts have the points one query would have, and
+// each series' points are joined in time order.
 func (p *Prom) rangeQuery(ctx context.Context, k fetchKey) ([]rangeSeries, error) {
+	step := int64(k.step / time.Second)
+	span := (maxRangePoints - 1) * step
+	if step <= 0 || k.end-k.start <= span {
+		return p.rangeQueryOnce(ctx, k)
+	}
+	var out []rangeSeries
+	index := map[string]int{}
+	for start := k.start; start <= k.end; start += span + step {
+		part, err := p.rangeQueryOnce(ctx, fetchKey{expr: k.expr, start: start, end: min(k.end, start+span), step: k.step})
+		if err != nil {
+			return nil, err
+		}
+		for _, s := range part {
+			id := labelsID(s.labels)
+			i, ok := index[id]
+			if !ok {
+				i = len(out)
+				index[id] = i
+				out = append(out, rangeSeries{labels: s.labels})
+			}
+			out[i].points = append(out[i].points, s.points...)
+		}
+	}
+	return out, nil
+}
+
+// labelsID identifies a series by its labels.
+func labelsID(labels map[string]string) string {
+	names := make([]string, 0, len(labels))
+	for n := range labels {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	for _, n := range names {
+		b.WriteString(n)
+		b.WriteByte(0)
+		b.WriteString(labels[n])
+		b.WriteByte(0)
+	}
+	return b.String()
+}
+
+func (p *Prom) rangeQueryOnce(ctx context.Context, k fetchKey) ([]rangeSeries, error) {
 	body, err := p.transport.Get(ctx, "/api/v1/query_range", url.Values{
 		"query": {k.expr},
 		"start": {strconv.FormatInt(k.start, 10)},
@@ -749,13 +761,19 @@ func (p *Prom) rangeQuery(ctx context.Context, k fetchKey) ([]rangeSeries, error
 	if err != nil {
 		return nil, err
 	}
+	return decodeRange(body)
+}
+
+// decodeRange reads a range query's answer. Points that are not a timestamp
+// and a number, and NaN values, are left out.
+func decodeRange(body []byte) ([]rangeSeries, error) {
 	var pr struct {
 		Status string `json:"status"`
 		Error  string `json:"error"`
 		Data   struct {
 			Result []struct {
 				Metric map[string]string `json:"metric"`
-				Values [][2]any          `json:"values"`
+				Values []rangePoint      `json:"values"`
 			} `json:"result"`
 		} `json:"data"`
 	}
@@ -767,22 +785,49 @@ func (p *Prom) rangeQuery(ctx context.Context, k fetchKey) ([]rangeSeries, error
 	}
 	out := make([]rangeSeries, 0, len(pr.Data.Result))
 	for _, r := range pr.Data.Result {
-		s := rangeSeries{labels: r.Metric}
+		s := rangeSeries{labels: r.Metric, points: make([]point, 0, len(r.Values))}
 		for _, pt := range r.Values {
-			ts, ok1 := pt[0].(float64)
-			vs, ok2 := pt[1].(string)
-			if !ok1 || !ok2 {
-				continue
+			if pt.ok && pt.v == pt.v {
+				s.points = append(s.points, point{pt.t, pt.v})
 			}
-			v, err := strconv.ParseFloat(vs, 64)
-			if err != nil || v != v {
-				continue
-			}
-			s.points = append(s.points, point{int64(ts), v})
 		}
 		out = append(out, s)
 	}
 	return out, nil
+}
+
+// rangePoint is one [timestamp, "value"] pair of a range query, read without
+// the per-value allocations of decoding it into []any: a month of W, R and U
+// is over a million of them.
+type rangePoint struct {
+	t  int64
+	v  float64
+	ok bool
+}
+
+func (p *rangePoint) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	if len(b) < 2 || b[0] != '[' || b[len(b)-1] != ']' {
+		return nil // not a pair: left out, as before
+	}
+	ts, v, found := bytes.Cut(b[1:len(b)-1], []byte(","))
+	if !found {
+		return nil
+	}
+	t, err := strconv.ParseFloat(string(bytes.TrimSpace(ts)), 64)
+	if err != nil {
+		return nil
+	}
+	v = bytes.TrimSpace(v)
+	if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' {
+		return nil
+	}
+	f, err := strconv.ParseFloat(string(v[1:len(v)-1]), 64)
+	if err != nil {
+		return nil
+	}
+	*p = rangePoint{t: int64(t), v: f, ok: true}
+	return nil
 }
 
 // AgentStatus is tare-agent as `tare check` describes it.

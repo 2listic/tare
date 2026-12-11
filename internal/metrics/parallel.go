@@ -207,21 +207,10 @@ func (p *Prom) prefetched(k fetchKey) *call {
 	return c
 }
 
-// cpuWaitRangeJobs are the range queries of the CPU wait rule: the stalled
-// candidates and, when containers have nodes, the node half that nodeStates
-// reads.
-func (p *Prom) cpuWaitRangeJobs(candidates, sel, agentSel string, start, end time.Time) []job {
-	jobs := []job{rangeJob(string(SigCPUWait), candidates, start, end, cpuWaitStep)}
-	if len(p.placement) > 0 {
-		jobs = append(jobs, nodeRangeJobs(sel, agentSel, start, end)...)
-	}
-	return jobs
-}
-
 // nodeRangeJobs are the node half of the CPU wait rule's range queries.
-func nodeRangeJobs(sel, agentSel string, start, end time.Time) []job {
+func nodeRangeJobs(start, end time.Time) []job {
 	var jobs []job
-	for _, e := range []string{nodeQueueExpr, nodeBusyExpr, nodeMinutesExpr, waitedExpr(sel, agentSel)} {
+	for _, e := range []string{nodeQueueExpr, nodeBusyExpr, nodeMinutesExpr} {
 		jobs = append(jobs, rangeJob(string(SigCPUWait)+"-node", e, start, end, cpuWaitStep))
 	}
 	return jobs

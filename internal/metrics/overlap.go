@@ -32,12 +32,12 @@ import (
 //   - the presence check and the self-checks go first, because every CPU wait
 //     query waits for them; then the rest, slowest first;
 //   - once the agent is found present and its self-checks answered, the CPU
-//     wait instant queries and the stalled candidates go out together,
-//     slowest first, without waiting for Observe to reach them, and the node
-//     half of the range queries follows once SetPlacement says where the
-//     containers run. Observe asks the range queries only if every instant
-//     query succeeded; when one fails they were sent for nothing, which
-//     changes no answer;
+//     wait rule's requests (W, R and U, and the mean: see cpuwait_series.go)
+//     go out together, slowest first, without waiting for Observe to reach
+//     them, and the node half of the range queries follows once SetPlacement
+//     says where the containers run. Observe asks the node half only if the
+//     container half succeeded; when it fails they were sent for nothing,
+//     which changes no answer;
 //   - the restarted pods' node goes out as soon as the restart count says
 //     something restarted, not after everything else.
 func (p *Prom) Prefetch(namespaces []string, window time.Duration) (release func()) {
@@ -82,16 +82,14 @@ func (p *Prom) Prefetch(namespaces []string, window time.Duration) (release func
 		agentSel := excludeInstances(bad)
 		end := p.now().Truncate(cpuWaitStep)
 		start := end.Add(-window)
-		chain := append(instantJobs(cpuWaitQueries(sel, agentSel, window), func(q cpuWaitQuery) (string, string) { return string(SigCPUWait), q.expr }),
-			rangeJob(string(SigCPUWait), stalledCandidatesExpr(sel, agentSel), start, end, cpuWaitStep))
-		b.start(slowestFirst(chain)...)
+		b.start(slowestFirst(cpuWaitJobs(sel, agentSel, window, start, end))...)
 		select {
 		case <-p.placedSignal():
 		case <-b.stop:
 			return
 		}
 		if len(p.placement) > 0 {
-			b.start(slowestFirst(nodeRangeJobs(sel, agentSel, start, end))...)
+			b.start(slowestFirst(nodeRangeJobs(start, end))...)
 		}
 	})
 
