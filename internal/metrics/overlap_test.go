@@ -152,8 +152,14 @@ func TestPrefetchGivesIdenticalResults(t *testing.T) {
 		vms, _ := p.ObserveVMs([]string{"ns"}, window)
 		return p, f, obs, nodes, vms, nil
 	}
+	// Prefetch sends the CPU wait set and its range queries once the agent is
+	// found, before Observe knows whether an instant query fails; when one
+	// does, Observe stops there and never asks the rest.
+	cpuWaitRanges := []string{stalledCandidatesExpr(selector([]string{"ns"}), ""), nodeQueueExpr, nodeBusyExpr,
+		nodeMinutesExpr, waitedExpr(selector([]string{"ns"}), "")}
 	speculative := func(e string) bool {
-		return strings.Contains(e, "tare_agent_") || slices.Contains(exprs(cpuWaitQueries(selector([]string{"ns"}), "", window)), e)
+		return strings.Contains(e, "tare_agent_") || slices.Contains(exprs(cpuWaitQueries(selector([]string{"ns"}), "", window)), e) ||
+			slices.Contains(cpuWaitRanges, e)
 	}
 	for name, respond := range queryFixtures() {
 		t.Run(name, func(t *testing.T) {
@@ -167,6 +173,9 @@ func TestPrefetchGivesIdenticalResults(t *testing.T) {
 			}
 			if !reflect.DeepEqual(p0.Health(), p1.Health()) {
 				t.Errorf("health differs:\n plain:    %+v\n prefetch: %+v", p0.Health(), p1.Health())
+			}
+			if name == "cpu-wait query fails" && !slices.ContainsFunc(p0.Health(), func(h SignalHealth) bool { return h.Signal == SigCPUWait && h.Err != nil }) {
+				t.Fatal("the fixture failed no CPU wait query")
 			}
 			if err0 != nil {
 				return // a failed run stops early; the batch had already gone out
@@ -211,7 +220,7 @@ func queryFixtures() map[string]func(string) (string, int) {
 		"no agent, no PSI":     agentCluster{}.respond,
 		"optional query fails": failing("container_oom_events_total", healthy.respond),
 		"required query fails": failing("max_over_time(container_memory_working_set_bytes", healthy.respond),
-		"cpu-wait query fails": failing("min_over_time(timestamp((sum by", healthy.respond),
+		"cpu-wait query fails": failing("min_over_time(timestamp(sum by", healthy.respond),
 		"all signals":          func(string) (string, int) { return vector("app", 1.5), 200 },
 		"VMs":                  func(string) (string, int) { return vmVector(dbVMI, 2), 200 },
 		"nodes":                func(string) (string, int) { return instanceVector(map[string]float64{"10.0.0.1:9100": 0.3}), 200 },

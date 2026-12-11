@@ -567,7 +567,21 @@ type Placement struct {
 // SetPlacement gives the CPU wait rule each container's node. A container it
 // does not list, or a Prom never given one, has no node context, and the
 // relative rule decides alone.
-func (p *Prom) SetPlacement(m map[Key]Placement) { p.placement = m }
+func (p *Prom) SetPlacement(m map[Key]Placement) {
+	p.placement = m
+	p.placedOnce.Do(func() { close(p.placedSignal()) })
+}
+
+// placedSignal is closed once SetPlacement has run; p.placement may be read
+// once it is.
+func (p *Prom) placedSignal() chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.placed == nil {
+		p.placed = make(chan struct{})
+	}
+	return p.placed
+}
 
 // The node's state per stretch, from node-exporter: run-queue wait per CPU over
 // the stretch, and its busiest minute. Rates over 2 minutes, so a 60-second

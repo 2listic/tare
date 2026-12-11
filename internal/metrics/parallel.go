@@ -1,13 +1,19 @@
 package metrics
 
 import (
+	"cmp"
 	"context"
+	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
-// DefaultConcurrency is how many queries a run keeps in flight at once.
+// DefaultConcurrency is how many queries a batch keeps in flight at once. A
+// run's batches overlap (see Prefetch), so the run as a whole can have a few
+// times that many in flight while they do.
 //
 // A month-long window turns each of the report's few dozen queries into
 // seconds or minutes of Prometheus work, and one after another they added up
@@ -207,9 +213,78 @@ func (p *Prom) prefetched(k fetchKey) *call {
 func (p *Prom) cpuWaitRangeJobs(candidates, sel, agentSel string, start, end time.Time) []job {
 	jobs := []job{rangeJob(string(SigCPUWait), candidates, start, end, cpuWaitStep)}
 	if len(p.placement) > 0 {
-		for _, e := range []string{nodeQueueExpr, nodeBusyExpr, nodeMinutesExpr, waitedExpr(sel, agentSel)} {
-			jobs = append(jobs, rangeJob(string(SigCPUWait)+"-node", e, start, end, cpuWaitStep))
-		}
+		jobs = append(jobs, nodeRangeJobs(sel, agentSel, start, end)...)
 	}
 	return jobs
+}
+
+// nodeRangeJobs are the node half of the CPU wait rule's range queries.
+func nodeRangeJobs(sel, agentSel string, start, end time.Time) []job {
+	var jobs []job
+	for _, e := range []string{nodeQueueExpr, nodeBusyExpr, nodeMinutesExpr, waitedExpr(sel, agentSel)} {
+		jobs = append(jobs, rangeJob(string(SigCPUWait)+"-node", e, start, end, cpuWaitStep))
+	}
+	return jobs
+}
+
+// Slowest first.
+//
+// A batch's workers take its jobs in list order, so a slow job late in the
+// list starts when the others are nearly done and then runs alone, with the
+// other workers, and the Prometheus cores they kept busy, idle until it ends.
+// Sending the slowest first leaves the cheap ones to fill in at the end.
+//
+// cost is an estimate, from the expression alone, of how much a request asks
+// of Prometheus: the steps it is evaluated at (a range query's, or its finest
+// subquery's) times the series selectors evaluated at each. On a 30-day
+// window it ranks the slow queries of a real cluster in their measured order;
+// it does not know how many series a selector matches, so cheap queries can
+// rank above each other in any order, which costs nothing.
+func (j job) cost() int64 {
+	steps := int64(1)
+	if j.key.step > 0 {
+		steps = (j.key.end-j.key.start)/int64(j.key.step/time.Second) + 1
+	}
+	for _, m := range subqueryRe.FindAllStringSubmatch(j.key.expr, -1) {
+		r, res := promDuration(m[1]), promDuration(m[2])
+		if r > 0 && res > 0 {
+			steps = max(steps, int64(r/res))
+		}
+	}
+	return steps * int64(max(1, strings.Count(j.key.expr, "{")))
+}
+
+var subqueryRe = regexp.MustCompile(`\[(\w+):(\w+)\]`)
+
+// promDuration parses the durations durationString writes (and seconds and
+// weeks); 0 for anything else.
+func promDuration(s string) time.Duration {
+	units := map[byte]time.Duration{'s': time.Second, 'm': time.Minute, 'h': time.Hour, 'd': 24 * time.Hour, 'w': 7 * 24 * time.Hour}
+	var d time.Duration
+	n := 0
+	digits := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			n, digits = n*10+int(c-'0'), true
+		case units[c] != 0 && digits:
+			d += time.Duration(n) * units[c]
+			n, digits = 0, false
+		default:
+			return 0
+		}
+	}
+	if digits {
+		return 0
+	}
+	return d
+}
+
+// slowestFirst orders jobs by cost, most expensive first; equal costs keep
+// their list order.
+func slowestFirst(jobs []job) []job {
+	out := slices.Clone(jobs)
+	slices.SortStableFunc(out, func(a, b job) int { return cmp.Compare(b.cost(), a.cost()) })
+	return out
 }

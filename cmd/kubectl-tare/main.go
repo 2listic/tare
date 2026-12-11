@@ -63,7 +63,7 @@ func defineFlags(fs *flag.FlagSet) *options {
 	fs.BoolVar(&o.explain, "explain", false, "after the tables, print the sentence behind every evidence code. The tables say what was measured; this says what it means and what it does not rule out.")
 	fs.BoolVar(&o.demo, "demo", false, "report on simulated workloads instead of a cluster, so the output can be seen without Kubernetes or Prometheus")
 	fs.DurationVar(&o.timeout, "timeout", 10*time.Minute, "give up after this long. A cluster-wide run on a large cluster is mostly waiting for the API server and Prometheus")
-	fs.IntVar(&o.promConcurrency, "prom-concurrency", metrics.DefaultConcurrency, "how many Prometheus queries to run at once. Every query is evaluated at the same instant, so the report is the same at any setting; 1 runs them one after another")
+	fs.IntVar(&o.promConcurrency, "prom-concurrency", metrics.DefaultConcurrency, "how many Prometheus queries each batch runs at once; the batches overlap, so a little more can be in flight. Every query is evaluated at the same instant, so the report is the same at any setting")
 	fs.BoolVar(&o.redact, "redact", false, "replace namespace, workload, container and node names with stable hashes, so a report can be sent to someone who should not see them. The hash is stable, not secret: a guessed name can be confirmed")
 	fs.BoolVar(&o.showVersion, "version", false, "print the version and exit")
 	// -n is what people actually type, and kubectl has trained them to.

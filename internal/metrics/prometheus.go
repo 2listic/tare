@@ -30,9 +30,13 @@ type Prom struct {
 	// placement is each container's node, for the node half of the CPU wait
 	// rule; see SetPlacement.
 	placement map[Key]Placement
+	// placed is closed once SetPlacement has run, for Prefetch to start the
+	// node half of the CPU wait rule's range queries.
+	placed     chan struct{}
+	placedOnce sync.Once
 
-	// Concurrency is how many queries are in flight at once; 0 means
-	// DefaultConcurrency, and 1 sends them one after another. See parallel.go.
+	// Concurrency is how many queries each batch has in flight at once; 0
+	// means DefaultConcurrency. See parallel.go and Prefetch.
 	Concurrency int
 	// Now is the evaluation time of every instant query, pinned on the first
 	// query when left zero, so that queries sent minutes apart describe the

@@ -81,9 +81,10 @@ stdout is data, stderr is the summary and warnings. Sections start with
 evidence codes are a stable API.
 
 `--prometheus <url>` overrides discovery; `--timeout 30m` for large clusters;
-`--prom-concurrency N` (default 6) runs that many Prometheus queries at once,
-all evaluated at the same instant, so the report does not depend on it (`1` runs
-them one after another);
+`--prom-concurrency N` (default 6) is how many Prometheus queries each batch
+sends at once (the main set, the CPU wait set and the node and VM sets run side
+by side, so a little more than N can be in flight), all evaluated at the same
+instant, so the report does not depend on it;
 `--node-watts` and `--grid-intensity` add an energy/CO2 estimate to `-o wide`.
 
 ## Permissions

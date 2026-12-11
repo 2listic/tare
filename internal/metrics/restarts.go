@@ -107,6 +107,27 @@ func (p *Prom) termReasons(sel string, window time.Duration, out map[Key]*Observ
 	}
 }
 
+// placeRestartsExpr is every pod's node over the window.
+func placeRestartsExpr(namespaces []string, window time.Duration) string {
+	sel := `node!=""`
+	if ns := nsSelector(namespaces); ns != "" {
+		sel = ns + "," + sel
+	}
+	return fmt.Sprintf(`max by (namespace,pod,node) (max_over_time(kube_pod_info{%s}[%s]))`, sel, durationString(window))
+}
+
+// restarted is whether the restart count's answer has a container that
+// restarted, as Observe will read it: placeRestarts asks only then.
+func restarted(samples []sample) bool {
+	for _, s := range samples {
+		k := keyOf(s.labels)
+		if k.Pod != "" && k.Container != "" && s.value > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // placeRestarts sets Node on every container that restarted, from
 // kube-state-metrics, so a churn finding can name the node of a pod the API
 // server has forgotten. Skipped when nothing restarted. A pod name reused on
@@ -119,11 +140,7 @@ func (p *Prom) placeRestarts(namespaces []string, window time.Duration, out map[
 	if !restarted {
 		return
 	}
-	sel := `node!=""`
-	if ns := nsSelector(namespaces); ns != "" {
-		sel = ns + "," + sel
-	}
-	expr := fmt.Sprintf(`max by (namespace,pod,node) (max_over_time(kube_pod_info{%s}[%s]))`, sel, durationString(window))
+	expr := placeRestartsExpr(namespaces, window)
 	pods, err := p.query(expr)
 	p.health = append(p.health, SignalHealth{Signal: SigPodNode, Query: expr, Err: err, Series: len(pods)})
 	if err != nil {
