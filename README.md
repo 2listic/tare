@@ -8,6 +8,17 @@ for CPU, not only how much they used, and explains every number it produces.
 Read-only. No agent, no CRD, no configuration: it reads the Kubernetes API and
 a Prometheus you already have, through the API server proxy.
 
+## Try it without a cluster
+
+```sh
+kubectl krew install --manifest-url=https://github.com/2listic/tare/releases/latest/download/tare.yaml
+kubectl tare report --demo        # simulated workloads, real analyzer
+kubectl tare report --demo -o tui # browse them, with per-row CPU/memory plots
+```
+
+No krew? See [Install](#install). On a real cluster, start with
+`kubectl tare check`: it says whether a report is possible and what is missing.
+
 ## Main ideas
 
 - **Pressure, not just usage.** A container capped at 100m that wants 400m shows
@@ -40,6 +51,14 @@ a Prometheus you already have, through the API server proxy.
   Guaranteed, warns on HPAs that scale on utilisation, and skips VPA Auto.
 
 ## Install
+
+With [krew](https://krew.sigs.k8s.io/):
+
+```sh
+kubectl krew install --manifest-url=https://github.com/2listic/tare/releases/latest/download/tare.yaml
+```
+
+Without it:
 
 ```sh
 os=$(uname -s | tr '[:upper:]' '[:lower:]')
@@ -98,7 +117,6 @@ what it lost; `kubectl tare check` tells you which.
 ## Known gaps
 
 - One node with dead (all-zero) PSI in a healthy cluster reads as calm.
-- Metrics that stopped mid-window are not flagged as stale.
 - The 16Mi memory floor has no derivation: read it as "lower than now".
 - A cyclic leak and an undersized container look the same.
 - GPUs: no usage verdict for MIG slices or shared (time-sliced, MPS) devices,
