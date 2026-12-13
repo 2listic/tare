@@ -58,6 +58,11 @@ for t in $targets; do
 done
 
 (cd dist && shasum -a 256 kubectl-tare_* > checksums.txt)
+# Uploaded with the archives, so `kubectl krew install --manifest-url` works
+# before krew-index merges, and copied over deploy/krew/tare.yaml for the
+# krew-index PR. Commit that copy after the release.
+./tools/krew-manifest.sh "$version" dist/checksums.txt > dist/tare.yaml
+cp dist/tare.yaml deploy/krew/tare.yaml
 ls -lh dist | awk 'NR > 1 {print $NF, $5}'
 
 if [ "$publish" != --publish ]; then
