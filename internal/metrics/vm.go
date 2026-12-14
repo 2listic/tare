@@ -210,7 +210,7 @@ func vmQueries(namespaces []string, window time.Duration) []vmQuery {
 			assign: func(o *VMObservation, v float64) { o.MemDomain = v }},
 		// Summed: virt-handler reports a VMI from the node it runs on, so a
 		// migration continues it as another series, and the series partition
-		// the window between them (KNOWN-FAILURES 61). The max was one node's
+		// the window between them (KNOWN-FAILURES 63). The max was one node's
 		// share. Only the seconds of a copy are counted twice.
 		{signal: SigVMMemDomain, expr: fmt.Sprintf(`sum by (namespace,name) (count_over_time(kubevirt_vmi_memory_domain_bytes{%s}[%s]))`, sel(), w),
 			assign: func(o *VMObservation, v float64) { o.Samples = int(v) }},

@@ -357,7 +357,7 @@ func pack(inv discover.Inventory, pods []discover.Pod, size Sizer) packResult {
 	// kubevirt.io/schedulable selector, its devices.kubevirt.io/kvm request),
 	// and placing it by room alone moved VMs onto nodes that run no
 	// virt-handler: an untainted control plane with free memory made a worker
-	// look empty today (KNOWN-FAILURES 70).
+	// look empty today (KNOWN-FAILURES 72).
 	for _, p := range movable {
 		cpu, mem := requests(p)
 		placed := false

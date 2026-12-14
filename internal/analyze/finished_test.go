@@ -9,7 +9,7 @@ import (
 	"github.com/2listic/tare/internal/metrics"
 )
 
-// KNOWN-FAILURES 72: a live migration leaves its source virt-launcher pod
+// KNOWN-FAILURES 74: a live migration leaves its source virt-launcher pod
 // Completed on the old node, and the report listed the VM on both nodes.
 // Likewise a pod a rollout replaced, or a Failed (evicted) one.
 func TestFinishedPodsAreNotWhereAWorkloadRuns(t *testing.T) {

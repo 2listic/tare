@@ -438,7 +438,7 @@ func TestTaintedNodeIsNotFreeSpace(t *testing.T) {
 // offers both, as the scheduler places it. A replay that put it wherever there
 // was room "moved" it onto the untainted k3s server, which runs no
 // virt-handler, and reported its worker empty today although it did not fit
-// beside the other VM (tare-vm-day-night smoke run, KNOWN-FAILURES 70).
+// beside the other VM (tare-vm-day-night smoke run, KNOWN-FAILURES 72).
 func TestVMMovesOnlyWhereKubeVirtRuns(t *testing.T) {
 	kvm := func(n discover.Node) discover.Node {
 		n = labelled(n, "kubevirt.io/schedulable", "true")

@@ -883,6 +883,10 @@ only on CPU p95 being near the limit, not on CPU starvation.
 **Fixed by:** the note now requires CPU starvation.
 `TestPinnedAtLimitNeedsCPUStarvation`.
 
+*(2026-11-19)* The note itself is gone: under 57 a CPU-starved container at its
+limit is censored, and the censored reason carries the advice. The test now
+guards against `CPU_DEMAND_CENSORED` on a container starved only of memory.
+
 ## 45. One refused namespace stopped the VPA scan
 
 **Looked like:** recommendations for workloads in namespaces `b` and `c`, with
@@ -1211,7 +1215,60 @@ metric, and the `NODE_CONTENTION` already on the row is withdrawn
 the node was full in the stretches the container waited, which the CPU wait
 rule already reads per stretch.
 
-## 57. A VM's touched memory read as a leak
+## 57. A starved container told to stay starved
+
+**Looked like:** `starved-api` in the demo, SATURATED on CPU pressure, wanting
+about 350m against a 200m limit, recommended 229m request / 250m limit and
+printed as the fix.
+
+**Was actually:** the limit echoed back. CFS never lets usage exceed the quota,
+so a starved container's usage at its limit is a lower bound on demand, not a
+measurement of it, and every number derived from it is invented. 33 is the
+same shape on memory, and was fixed there; CPU kept the ratchet.
+`CPU_PINNED_AT_LIMIT` said "raise the limit" beside numbers that barely did.
+
+**Caught by:** adding a starved workload to the demo, which until then showed
+no pressure at all: every row was a shrink.
+
+**Fixed by:** a CPU-starved container whose peak reached 95% of its limit is
+censored, as memory is after an OOMKill: `CPU_DEMAND_CENSORED`, `100m→?`,
+current request and limit held, no CPU field in `-o patch` or the GitOps diff,
+and `CPU unknown on N` in the totals. `CPU_PINNED_AT_LIMIT` is gone; the
+censored reason carries its advice. Without a limit nothing capped usage, and
+the measured raise stands. `TestCPUStarvedAtLimitIsCensored`,
+`TestCPUStarvedWithoutLimitIsNotCensored`, `TestPatchLeavesCensoredCPUAlone`,
+`TestDemoShowsCPUPressure`.
+
+**Not fixed:** a starved container throttled below its limit (bursts inside a
+100ms period that a 1-minute rate averages away) still gets a usage-derived
+raise. That usage is also depressed by the throttling, so the raise is a floor
+too; it errs in the safe direction, since the starvation hold never lowers
+anything, but it can read as more of an answer than it is.
+
+## 58. One measured replica proved a workload's GPUs idle
+
+**Looked like:** a two-replica GPU Deployment, IDLE with `GPU_IDLE`, and the
+summary line `GPUs idle 2 of 2` with nothing unmeasured.
+
+**Was actually:** one replica measured. dcgm-exporter named only the replica on
+a node it ran on; the other held its GPU with no device metric at all. The
+fold takes the worst case over the replicas it has data for, so the one idle
+replica set `GPUBusyMax` to 0 and `Have[gpu-busy]` to true for the whole
+workload, and the totals multiplied by `Pods`. `holdStale` in the same branch
+was written to avoid exactly this ("2 of 3 never shrinks to 2 of 2"); the GPU
+path was not.
+
+**Caught by:** PR #15 review, asking what a partial exporter rollout would
+report. `kubectl tare check`'s own attribution message names the causes: pods
+newer than the last scrape, nodes the exporter does not run on.
+
+**Fixed by:** `aggregate` counts live GPU replicas with no device metrics. Any
+at all and no GPU verdict is drawn: `GPU_NOT_MEASURED` ("1 of its 2
+replicas..."), `gpuProvedIdle` false so the workload cannot be IDLE on GPU
+grounds, and the devices count as unmeasured in the totals.
+`TestGPUIdleNeedsEveryReplicaMeasured`, checked red with the fix reverted.
+
+## 59. A VM's touched memory read as a leak
 
 **Looked like:** nothing yet: no cluster tare has run on had KubeVirt VMs. On
 one that does, an idle Linux VM whose page cache fills over a week would read
@@ -1234,9 +1291,9 @@ plus overhead; guest memory is lowered only on the guest's own report.
 `TestVMArchetypes` (idle-linux-vm, windows-vm), `TestVMPodMemoryNeverBelowTheGuest`.
 A deliberately reverted leak guard turns the first red.
 
-## 58. A live migration made one VM two replicas and dropped its history
+## 60. A live migration made one VM two replicas and dropped its history
 
-**Looked like:** nothing yet, for the same reason as 57.
+**Looked like:** nothing yet, for the same reason as 59.
 
 **Was actually:** during a live migration a VMI runs two virt-launcher pods,
 source and target, and both were folded into the workload as replicas:
@@ -1255,7 +1312,7 @@ its VM; a VM's sample count is at least the VMI's own (`kubevirt_vmi_memory_doma
 `TestMigratingVMIsOneVM`, `TestPodsReplacedByMigrationAreCreditedToTheVM`,
 `TestVirtLauncherPodsResolveToTheirVirtualMachine`.
 
-## 59. Every VM was pinned in the node replay, for the wrong reason
+## 61. Every VM was pinned in the node replay, for the wrong reason
 
 **Looked like:** nothing yet; on a KubeVirt cluster, every VM in
 `PinReasons` as "has a nodeSelector".
@@ -1274,7 +1331,7 @@ eviction strategy that shuts it down on a drain, dedicated CPUs, hugepages, host
 devices or SR-IOV, or a VMI that could not be read. KubeVirt's own selectors,
 devices and (for a migratable VM) PVCs are ignored. `TestVMPinRules`.
 
-## 60. A VM patch was refused as "pod template is immutable"
+## 62. A VM patch was refused as "pod template is immutable"
 
 **Looked like:** nothing yet; on a KubeVirt cluster `-o patch` would print
 `skipped vms/VirtualMachineInstance/db [compute]: a VirtualMachineInstance pod
@@ -1294,7 +1351,7 @@ by an instancetype, and a bare VMI, are refused with their own reasons.
 `TestPatchTargetsTheVirtualMachineDomain`, `TestVMEditWritesTheDomain`,
 `TestVMPatchable`.
 
-## 61. A pod minutes old cut its workload's evidence to one pod
+## 63. A pod minutes old cut its workload's evidence to one pod
 
 **Looked like:** on the lab cluster (KubeVirt v1.9.0, 2026-11-24), a VM
 reported in the middle of its second live migration had 140
@@ -1313,7 +1370,7 @@ the first migration the same VM had 137 against 148.
   VMs: any workload is cut to one pod for up to five minutes after a rollout,
   a restart or a scale-up, and for its whole window if a pod lived under five
   minutes between two grid points.
-- A VM's sample count is at least the VMI's own (58), the guard meant to hold
+- A VM's sample count is at least the VMI's own (60), the guard meant to hold
   when the pods' history is lost. It took `max by (namespace,name)` of
   `count_over_time(kubevirt_vmi_memory_domain_bytes)`, but virt-handler reports
   a VMI from the node it runs on, labelled with the node and its own pod, so a
@@ -1333,16 +1390,16 @@ copy, when both nodes report the VMI, are counted twice.
 `TestVMSampleCountsAddUpTheNodesSeries`; `TestWithoutSpansTheBestPodStands`
 still holds. Reverting either fix turns its test red.
 
-## 62. Every VM was still pinned, by `kubernetes.io/arch`
+## 64. Every VM was still pinned, by `kubernetes.io/arch`
 
 **Looked like:** on the lab cluster (KubeVirt v1.9.0, 2026-11-24), every VM
 in the node replay was pinned,
-`has a nodeSelector`, as before 59 was fixed.
+`has a nodeSelector`, as before 61 was fixed.
 
-**Was actually:** 59 ignored the nodeSelector keys containing `kubevirt.io`.
+**Was actually:** 61 ignored the nodeSelector keys containing `kubevirt.io`.
 KubeVirt v1.9 also gives every virt-launcher pod `kubernetes.io/arch: amd64`,
 from the VMI's architecture, and that one key pinned every VM. The fakes and
-the simulator's launcher pods had no arch selector, so the tests of 59 passed.
+the simulator's launcher pods had no arch selector, so the tests of 61 passed.
 After a migration the pods also carry about thirty `cpu-feature`,
 `cpu-model-migration` and `cpu-vendor` keys under `node.kubevirt.io`; those
 were already ignored.
@@ -1358,9 +1415,9 @@ say, still pins. `TestVMPinRules` (KubeVirt's own arch selector, arch set by
 the VM's author, a kubevirt.io key set by the VM's author),
 `TestVMINodeSelectorIsRead`.
 
-## 63. Every VM was still pinned, by KubeVirt's own node affinity
+## 65. Every VM was still pinned, by KubeVirt's own node affinity
 
-**Looked like:** on the lab cluster (KubeVirt v1.9.0, 2026-11-24), with 62
+**Looked like:** on the lab cluster (KubeVirt v1.9.0, 2026-11-24), with 64
 fixed, an ordinary live-migratable VM with no affinity of its own was pinned
 in the node replay, `has affinity or anti-affinity rules`.
 
@@ -1370,7 +1427,7 @@ affinity of its own (`pkg/virt-controller/services/template.go`): a required
 CPU model is unset or `host-model`, which is most VMs; a `DoesNotExist` on
 `cpu-feature.node.kubevirt.io/<feature>` for each CPU feature the VM forbids;
 and, with cross-architecture virtualization on, a preferred
-`kubernetes.io/arch` term. 62 taught the nodeSelector check to ignore
+`kubernetes.io/arch` term. 64 taught the nodeSelector check to ignore
 KubeVirt's keys, and the affinity check, the next in line, pinned the same VMs.
 Like the selectors, these terms only keep a VM off nodes that cannot run it.
 After a live migration the VM's pod is the migration's target pod, which also
@@ -1385,7 +1442,7 @@ affinity is movable, 2026-11-24.
 **Fixed by:** a migratable VM ignores an affinity made only of the terms
 KubeVirt adds itself, unless the VMI's own `spec.affinity` is set: then its
 author chose it, and it pins the VM like any pod's. Those terms are node
-affinity on KubeVirt's keys (the same `kubevirtSelector` as 62), the
+affinity on KubeVirt's keys (the same `kubevirtSelector` as 64), the
 migration's anti-affinity whose selector is the pod's own
 `kubevirt.io/created-by`, and a decentralized migration's
 `kubernetes.io/hostname NotIn`. Any other pod affinity or anti-affinity
@@ -1396,7 +1453,7 @@ and a decentralized migration, affinity set by the VM's author, a key not
 KubeVirt's, matchFields, anti-affinity against another VMI or not KubeVirt's,
 hostname In), `TestVMINodeSelectorIsRead`.
 
-## 64. A VM's report contradicted itself, and its patch
+## 66. A VM's report contradicted itself, and its patch
 
 **Looked like:** on the lab cluster (KubeVirt v1.9.0, 2026-11-24) every VM
 patch was right, accepted and gave the predicted pod, but the sentences around
@@ -1443,7 +1500,7 @@ does not read `guestAtBoot`. `TestVMChangeNotesNameEveryCause`,
 `TestBareVMIHasNoRestartNote`, `TestCeilingRestatedForTheNewGuest`,
 `TestNeedsVCPUsSaysWhatTheRequestIsFor`.
 
-## 65. A large VM read SATURATED on a wait a small one would not
+## 67. A large VM read SATURATED on a wait a small one would not
 
 **Looked like:** nothing yet on a cluster; found in review (2026-11-25). A
 16-vCPU VM whose vCPUs each waited 0.4% of the time for a host CPU would read
@@ -1459,7 +1516,7 @@ per-vCPU wait that tripped it.
 **Fixed by:** the mean over vCPUs (`avg by (namespace,name)`), so the delay
 reads on PSI's scale whatever the VM's size. `TestVCPUDelayIsPerVCPU`.
 
-## 66. A guest could be shrunk on a used memory it never reported
+## 68. A guest could be shrunk on a used memory it never reported
 
 **Looked like:** found in review (2026-11-25), and half of it on the lab
 cluster (KubeVirt v1.9.0, 2026-11-23). A guest reporting `usable_bytes` but
@@ -1481,7 +1538,7 @@ vCPU peaks do. `TestGuestMemCoverageAloneIsNotAReport`,
 `TestGuestMemZeroUsedIsNotEvidence`, `TestGuestMemPeakIsSampledFinely`. A peak
 shorter than a minute can still fall between steps.
 
-## 67. A VM patch could be rejected, or overcommit the guest it raised
+## 69. A VM patch could be rejected, or overcommit the guest it raised
 
 **Looked like:** found in review (2026-11-25). A VM authored with
 `limits.cpu: 1`, saturated and raised to 2, got a patch with requests above
@@ -1505,7 +1562,7 @@ the guest is left as the deliberate overcommit it is. Every writer writes
 limits as one block, not two `resources:` keys. `TestPlanForAVMKeepsItsLimitsValid`,
 `TestVMWritersWriteLimits`, `TestVMPatchWritesLimits`, `TestVMAuthoredLimitsAreRead`.
 
-## 68. A VM in a pool was patched, and its pool would revert it
+## 70. A VM in a pool was patched, and its pool would revert it
 
 **Looked like:** found in review (2026-11-25). A VirtualMachine owned by a
 VirtualMachinePool was patchable like any other; the pool rewrites its VMs
@@ -1527,7 +1584,7 @@ virt-launcher pod is skipped as a container KubeVirt sizes itself.
 `TestVMControllerAboveIsRead`, `TestVMUnderAControllerIsNotPatched`,
 `TestVMSidecarSkipSaysWhatItIs`.
 
-## 69. `--redact` left a VM's node selector and guest OS in the JSON
+## 71. `--redact` left a VM's node selector and guest OS in the JSON
 
 **Looked like:** found in review (2026-11-25). A redacted report's JSON still
 carried `NodeSelector` (a `kubernetes.io/hostname` value is a node name, hashed
@@ -1542,7 +1599,7 @@ nothing else in `VMSpec`.
 input is untouched, and a node hashes the same in the selector as in the node
 list. `TestRedactHidesVMSelectorAndGuestOS`.
 
-## 70. A VM was "moved" onto a node that cannot run VMs
+## 72. A VM was "moved" onto a node that cannot run VMs
 
 **Looked like:** found on a cluster (k8s-experiments tare-vm-day-night, smoke run,
 2026-11-27). On a two-worker KubeVirt cluster whose k3s server is untainted and
@@ -1552,7 +1609,7 @@ said that VM (1804 MiB requested) did not fit beside the other on the remaining
 worker (1786 MiB free). A controller that waited for tare to say a resize frees
 a node never heard it: the worker was already "free".
 
-**Was actually:** to keep a live-migratable VM movable (59, 62, 63), the pin rules
+**Was actually:** to keep a live-migratable VM movable (61, 64, 65), the pin rules
 ignore KubeVirt's `kubevirt.io/schedulable` nodeSelector and the
 `devices.kubevirt.io/*` resources the virt-launcher pod requests. Nothing put
 them back where the replay places the pod: `pack` placed a movable pod on the
@@ -1569,10 +1626,10 @@ changes where VMs can go and nothing else. `TestVMMovesOnlyWhereKubeVirtRuns`
 (fails without the fix with the smoke run's `EmptyToday`),
 `TestUnconstrainedPodTakesAnyRoom`, `TestExtendedResourcesAreReadForPlacement`.
 
-## 71. A report scoped to one namespace packed nodes as if it held them alone
+## 73. A report scoped to one namespace packed nodes as if it held them alone
 
 **Looked like:** found on a cluster (k8s-experiments tare-vm-day-night, first
-full run, 2026-11-27), with 70 fixed. `kubectl tare report -n tareday` still
+full run, 2026-11-27), with 72 fixed. `kubectl tare report -n tareday` still
 listed the worker holding one web VM under `EmptyToday` in every report, at the
 VM's current 1.5Gi, for the whole day. The scheduler's figures said the other
 worker had 1786 MiB free and the VM requests 1804 MiB. The commitment table
@@ -1585,8 +1642,8 @@ six times in the night and was told each time the node was already free.
 report's scope. With `-n`, every pod outside it was invisible: here
 virt-handler and node-exporter (300 MiB on each worker), which the replay
 handed out as free room. The self-check could not catch it, since every pod
-it did see fitted its node. The smoke run's symptom, filed as 70, had this
-cause too: 70 is a real fault (the server offers no `devices.kubevirt.io/kvm`),
+it did see fitted its node. The smoke run's symptom, filed as 72, had this
+cause too: 72 is a real fault (the server offers no `devices.kubevirt.io/kvm`),
 but fixing it alone left the VM fitting on the other worker.
 
 **Fixed by:** the replay reads the pods and budgets of every namespace, whatever
@@ -1597,7 +1654,7 @@ did. If the cluster-wide pod list is refused, the replay is refused
 scoped pods. `TestNodeReplayCountsPodsOutsideTheScope`,
 `TestNodeReplayRefusesWithoutEveryPod` (both fail without the fix).
 
-## 72. A migrated VM was reported on both nodes
+## 74. A migrated VM was reported on both nodes
 
 **Looked like:** found on a cluster (k8s-experiments tare-vm-day-night, first
 full run, 2026-11-27). A VM that had live-migrated once, at setup, two hours
@@ -1619,7 +1676,7 @@ switch-over, and that is the VM's history in the window.
 `TestFinishedPodsAreNotWhereAWorkloadRuns` (fails without the fix),
 `TestCompletedLauncherIsFinished`.
 
-## 73. Pods that cannot have series were counted as missing coverage
+## 75. Pods that cannot have series were counted as missing coverage
 
 **Looked like:** found on a test cluster (2026-12-01). `tare check` warned
 "only 71 of 81 containers in scope have metrics", and diffing the pod list
@@ -1645,7 +1702,7 @@ has no other pod is still a NO-DATA row, as it should be.
 `TestUnscheduledPodIsNotAReplica` (both fail without the fix),
 `TestPendingPodIsPending`.
 
-## 74. Every restart churn was held, with only a count to explain it
+## 76. Every restart churn was held, with only a count to explain it
 
 **Looked like:** issue #20. Many `UNVERIFIED` rows on a real cluster, each with
 `RESTART_CHURN` and the sentence "container restarted N times in the window".
@@ -1679,7 +1736,7 @@ nothing, which is today's behaviour.
 
 ## Open, and not yet solved
 
-**KubeVirt support has not met a cluster with VMs.** Everything in 57-60 and
+**KubeVirt support has not met a cluster with VMs.** Everything in 59-62 and
 the VM sizing behind it is tested against the simulator and fakes only. The
 queries are written from KubeVirt's metric reference and three details are
 unconfirmed on a live virt-handler: the case of the `state` label on
@@ -1748,13 +1805,22 @@ query keyed by container id and has not been verified against a real
 Prometheus. Until then a cyclic leaker and a container that is simply too small
 are indistinguishable here, and the report says so rather than picking one.
 
-**A container whose metrics stopped mid-window is sized from stale data.** The
-window is wide on purpose, so a kubelet that stopped reporting five days ago
-still leaves a fortnight of history behind it, and nothing in the report says
-the data is old. Confidence falls, because the sample count falls, but that is
-an accident of the same arithmetic rather than a statement about staleness. The
-measurement that would settle it is the timestamp of the last sample per
-container, which is one more query and has not been added.
+~~**A container whose metrics stopped mid-window is sized from stale data.**~~
+*(Closed 2026-11-19.)* The window is wide on purpose, so a kubelet that stopped
+reporting five days ago still leaves a fortnight of history behind it, and
+nothing in the report said the data was old. Confidence fell, because the
+sample count fell, but that was an accident of the same arithmetic rather than a
+statement about staleness. The timestamp of the last sample per container was
+already queried (`LastSeen`, for coverage) and simply never compared with the
+clock. Now a live replica whose newest sample is over an hour old gets
+`METRICS_STALE`; a reduction or IDLE becomes UNVERIFIED, confidence drops to low
+when every live replica is silent, and starvation stands. `StaleAfter` (1h) is
+chosen, not derived. `internal/analyze/stale_test.go`. The query is the
+coverage query, in use since 2026-10-26, but nothing records it being checked
+against a real Prometheus on a series that stopped: by PromQL semantics the
+subquery's `timestamp()` returns nothing once the series goes stale, so the max
+is the last sample, and that is the unverified step. Check it on the lab
+cluster by stopping a pod's scrape and reading `LastSeen`.
 
 **A CPU limit below the current one is never measured.** It has been decided:
 tare holds CPU limits and only ever raises them (53). Lowering one safely would

@@ -286,7 +286,7 @@ func vmPinReason(p *corev1.Pod, vm *VMSpec) string {
 // the VMI's architecture. They choose which nodes can run a VM at all, and a
 // live migration goes only to such a node, so none of them holds the VM where
 // it is. Matching "kubevirt.io" alone pinned every VM on KubeVirt v1.9, which
-// adds kubernetes.io/arch (KNOWN-FAILURES 62). A key the VMI's own spec sets
+// adds kubernetes.io/arch (KNOWN-FAILURES 64). A key the VMI's own spec sets
 // is the author's, and pins it like any other pod's.
 func kubevirtSelector(k string) bool {
 	return strings.Contains(k, "kubevirt.io") || k == corev1.LabelArchStable
@@ -308,7 +308,7 @@ func kubevirtSelector(k string) bool {
 //
 // Any other pod affinity or anti-affinity (KubeVirt's own for persistent
 // reservations included), a matchFields term, or any other key is a real
-// constraint and pins (KNOWN-FAILURES 63).
+// constraint and pins (KNOWN-FAILURES 65).
 func kubevirtAffinity(p *corev1.Pod, a *corev1.Affinity) bool {
 	if a.PodAffinity != nil {
 		return false

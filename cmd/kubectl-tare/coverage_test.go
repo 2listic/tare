@@ -72,7 +72,7 @@ func TestCoverageIgnoresPodsThatCannotHaveSeries(t *testing.T) {
 	for k := range obs {
 		covered[k] = true
 	}
-	if note, ok := coverageVerdict(containers, covered, true); !ok || note != "all 2 containers in scope have metrics" {
+	if note, ok := coverageVerdict(containers, covered); !ok || note != "all 2 containers in scope have metrics" {
 		t.Errorf("check: %q ok=%v, want 2 of 2", note, ok)
 	}
 
@@ -82,7 +82,7 @@ func TestCoverageIgnoresPodsThatCannotHaveSeries(t *testing.T) {
 	if _, got := coverageNote(containers, obs); got.Missing != 1 || got.Total != 2 {
 		t.Errorf("report: running pod without series: %+v, want 1 missing of 2", got)
 	}
-	if note, ok := coverageVerdict(containers, covered, true); ok || !strings.Contains(note, "only 1 of 2") {
+	if note, ok := coverageVerdict(containers, covered); ok || !strings.Contains(note, "only 1 of 2") {
 		t.Errorf("check: %q ok=%v, want only 1 of 2", note, ok)
 	}
 }

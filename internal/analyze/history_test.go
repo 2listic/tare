@@ -151,7 +151,7 @@ func TestWithoutSpansTheBestPodStands(t *testing.T) {
 // deleted, the second ran 25, and the third had started 5 seconds before tare
 // ran. Spans are sampled on a 5-minute grid, so the third had samples and no
 // span, and coverage fell back to the first pod alone: 140 samples of 240,
-// and the VM UNVERIFIED beside an identical one rated OK (KNOWN-FAILURES 61).
+// and the VM UNVERIFIED beside an identical one rated OK (KNOWN-FAILURES 63).
 func TestAPodYoungerThanTheSpanGridStillCounts(t *testing.T) {
 	const now = 1_800_000_000.0
 	minute := 60.0

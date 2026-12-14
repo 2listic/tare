@@ -264,7 +264,7 @@ func TestUnlimitedContainersAreCountedPerContainer(t *testing.T) {
 
 // What a virt-launcher pod requests beyond CPU and memory is read, so the
 // replay can keep the VM on nodes that offer it, and a node's allocatable
-// extended resources are read so it can tell which do (KNOWN-FAILURES 70).
+// extended resources are read so it can tell which do (KNOWN-FAILURES 72).
 func TestExtendedResourcesAreReadForPlacement(t *testing.T) {
 	q := resource.MustParse
 	p := &corev1.Pod{

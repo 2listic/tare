@@ -101,6 +101,11 @@ type Cluster struct {
 	// VMs is virt-handler's per-VMI view, joined to each VM's compute
 	// container by namespace and VMI name. Nil when it was not read.
 	VMs map[metrics.VMKey]*metrics.VMObservation
+
+	// Now is when the observations were taken. A live replica whose newest
+	// sample is much older stopped reporting, and is flagged METRICS_STALE.
+	// Zero skips the check: the simulator has no wall clock to be behind.
+	Now time.Time
 }
 
 // Run joins containers with observations and produces findings, most severe
@@ -128,17 +133,20 @@ func RunWithCluster(containers []discover.Container, obs map[metrics.Key]*metric
 		// above made stale; applySignalGaps reads the final numbers to say
 		// which of them stand on a missing signal.
 		c := cl.Constraints[discover.ConstraintKey(f.Namespace, f.Workload)]
+		markGPUSharing(f, cl.Nodes)
 		decide(f, window, th)
 		decideVM(f, th)
 		holdGuaranteed(f, c)
 		applyNodes(f, cl.Nodes, cl.NodeUtil, th)
 		applyInference(f, cl.Nodes)
+		applyGPUUsage(f, window, th)
 		applyAuthored(f, f.Authored)
 		authoredQoSNote(f, f.Authored)
 		applyConstraints(f, c)
 		f.reconcileFloors(th)
 		applySignalGaps(f)
 		holdTooYoung(f, th)
+		holdStale(f, cl.Now, th)
 		noteVMChange(f)
 		out = append(out, *f)
 	}
@@ -184,6 +192,7 @@ func aggregate(containers []discover.Container, obs map[metrics.Key]*metrics.Obs
 				CPULimit: c.CPULimit, MemLimit: c.MemLimit,
 				WorkloadKind: c.WorkloadKind,
 				GPUs:         c.GPUs,
+				GPUResource:  c.GPUResource,
 				Authored:     c.Authored,
 				Ceilings:     ceilings.Detect(c.Spec),
 			}
@@ -195,7 +204,7 @@ func aggregate(containers []discover.Container, obs map[metrics.Key]*metrics.Obs
 		}
 		// A finished pod (a VM's migration source, a pod a rollout replaced)
 		// is not where the workload runs, nor one of its pods: listing its
-		// node told a reader the VM ran on two nodes (KNOWN-FAILURES 72). Its
+		// node told a reader the VM ran on two nodes (KNOWN-FAILURES 74). Its
 		// samples are still folded below. A pod still waiting for a node is
 		// not one of its pods either: it holds nothing a smaller request
 		// would free, and counting it multiplied the saving.
@@ -219,12 +228,24 @@ func aggregate(containers []discover.Container, obs map[metrics.Key]*metrics.Obs
 		k := metrics.Key{Namespace: c.Namespace, Pod: c.Pod, Container: c.Name}
 		live[k] = true
 		o := obs[k]
+		// A live replica holding a GPU that no device metric names (a finished
+		// pod is not live: it holds no device any more). Without
+		// this count the measured replicas speak for it, and one idle replica
+		// proves the whole workload's GPUs idle.
+		if c.GPUs > 0 && !c.Finished && (o == nil || o.GPU == nil) {
+			f.gpuUnmeasured++
+		}
 		if o == nil {
 			continue
 		}
 		fold(f, o, true, th)
 		foldRestart(f, o, k.Pod, c.Node)
 		spans[gk] = append(spans[gk], o)
+		// A finished pod stopped reporting because it stopped: its newest
+		// sample is old by design, not a sign the workload went silent.
+		if !c.Finished {
+			f.liveLastSeen = append(f.liveLastSeen, o.LastSeen)
+		}
 
 		// The memory trend is a per-pod pair, and the two halves must come from
 		// the same pod: comparing one replica's early average against another's
@@ -320,6 +341,43 @@ func fold(f *Finding, o *metrics.Observation, live bool, th Thresholds) {
 	if o.OOMEvents > 0 {
 		f.OOMKilled = true
 	}
+	if o.GPU != nil {
+		foldGPU(f, o.GPU)
+	}
+}
+
+// foldGPU is fold for device use: the worst case for every value, except the
+// idle device count, which is the fewest any pod had - a count every replica
+// can give up, not one that only the quietest replica could.
+func foldGPU(f *Finding, g *metrics.GPUObservation) {
+	f.GPUBusyMax = max(f.GPUBusyMax, g.BusyMax)
+	f.GPUBusyAvg = max(f.GPUBusyAvg, g.BusyAvg)
+	f.GPUSMActiveAvg = max(f.GPUSMActiveAvg, g.SMActiveAvg)
+	f.GPUSMActiveP95 = max(f.GPUSMActiveP95, g.SMActiveP95)
+	f.GPUMemMax = max(f.GPUMemMax, g.MemMax)
+	if f.gpuPods == 0 || len(g.IdleDevices) < f.GPUIdleDevices {
+		f.GPUIdleDevices = len(g.IdleDevices)
+	}
+	f.gpuPods++
+	if g.FirstSeen > 0 && (f.GPUFirstSeen == 0 || g.FirstSeen < f.GPUFirstSeen) {
+		f.GPUFirstSeen = g.FirstSeen
+	}
+	f.GPULastSeen = max(f.GPULastSeen, g.LastSeen)
+	for _, p := range g.SharedWith {
+		if !slices.Contains(f.GPUSharedWith, p) {
+			f.GPUSharedWith = append(f.GPUSharedWith, p)
+		}
+	}
+	if f.Have == nil {
+		f.Have = map[metrics.Signal]bool{}
+	}
+	for sig, ok := range map[metrics.Signal]bool{
+		metrics.SigGPUBusy: g.HasBusy, metrics.SigGPUSMActive: g.HasSM, metrics.SigGPUMem: g.HasMem,
+	} {
+		if ok {
+			f.Have[sig] = true
+		}
+	}
 }
 
 // coverage is how many scrapes' worth of the window a workload's pods cover
@@ -335,7 +393,7 @@ func fold(f *Finding, o *metrics.Observation, live bool, th Thresholds) {
 // A pod without a span beside pods with one is not a failed query: spans are
 // sampled on a 5-minute grid, and a pod that started after the last grid
 // point (a rollout's or a migration's newest pod), or lived between two, has
-// none yet (KNOWN-FAILURES 61). Its samples are added as they are. They are
+// none yet (KNOWN-FAILURES 63). Its samples are added as they are. They are
 // at most one step's worth, so a replica running beside the others is
 // overcounted by that much at most, where falling back to the best pod
 // dropped every pod but one.
