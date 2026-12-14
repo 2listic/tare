@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -169,6 +170,97 @@ func checkAgainstPromQL(t *testing.T, a cpuWaitAnswers, answer func(name string)
 	}
 }
 
+// writeComparison writes every answer as rows of answer, namespace, pod,
+// container, time, Prometheus' value, tare's value and whether they are the
+// same bits. Values are the shortest decimal that reads back to the same
+// float64, so equal text means equal values; "-" is no answer. Instant
+// answers have no time; candidates and waited have one row per step. Waited
+// is 1 on a step that waited: Prometheus answers W there, tare keeps only
+// the step.
+func writeComparison(t *testing.T, path string, a cpuWaitAnswers, answer func(name string) []byte) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	num := func(v float64, ok bool) string {
+		if !ok {
+			return "-"
+		}
+		return strconv.FormatFloat(v, 'g', -1, 64)
+	}
+	row := func(name string, k Key, at, prom, tare string) {
+		same := "yes"
+		if prom != tare {
+			same = "NO"
+		}
+		fmt.Fprintf(f, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", name, k.Namespace, k.Pod, k.Container, at, prom, tare, same)
+	}
+	sorted := func(keys map[Key]bool) []Key {
+		out := make([]Key, 0, len(keys))
+		for k := range keys {
+			out = append(out, k)
+		}
+		slices.SortFunc(out, func(x, y Key) int {
+			return strings.Compare(x.Namespace+"/"+x.Pod+"/"+x.Container, y.Namespace+"/"+y.Pod+"/"+y.Container)
+		})
+		return out
+	}
+	stamp := func(ts int64) string { return time.Unix(ts, 0).UTC().Format(time.RFC3339) }
+	fmt.Fprintln(f, "answer\tnamespace\tpod\tcontainer\ttime\tprometheus\ttare\tsame")
+	instants := map[string]map[Key]float64{
+		"stretches": a.stretches, "normal": a.normal, "coverage": a.coverage, "first": a.first, "last": a.last,
+	}
+	for _, name := range []string{"stretches", "normal", "coverage", "first", "last"} {
+		want, got := decodeVectorByKey(t, answer(name)), instants[name]
+		for _, k := range sorted(bothKeys(want, got)) {
+			w, wok := want[k]
+			g, gok := got[k]
+			row(name, k, "", num(w, wok), num(g, gok))
+		}
+	}
+	for _, name := range []string{"candidates", "waited"} {
+		rs, err := decodeRange(answer(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := byKey(rs)
+		got := a.candidates
+		if name == "waited" {
+			got = map[Key][]point{}
+			for k, steps := range a.waited {
+				for ts := range steps {
+					got[k] = append(got[k], point{t: ts, v: 1})
+				}
+			}
+		}
+		for _, k := range sorted(bothKeys(want, got)) {
+			w, g := map[int64]float64{}, map[int64]float64{}
+			var times []int64
+			for _, p := range want[k] {
+				w[p.t] = p.v
+				if name == "waited" {
+					w[p.t] = 1 // tare keeps only whether the step waited
+				}
+				times = append(times, p.t)
+			}
+			for _, p := range got[k] {
+				if _, seen := w[p.t]; !seen {
+					times = append(times, p.t)
+				}
+				g[p.t] = p.v
+			}
+			slices.Sort(times)
+			for _, ts := range slices.Compact(times) {
+				wv, wok := w[ts]
+				gv, gok := g[ts]
+				row(name, k, stamp(ts), num(wv, wok), num(gv, gok))
+			}
+		}
+	}
+}
+
 func bothKeys[V any](a, b map[Key]V) map[Key]bool {
 	out := map[Key]bool{}
 	for k := range a {
@@ -211,6 +303,9 @@ func decodeVectorByKey(t *testing.T, body []byte) map[Key]float64 {
 // a report would use. Opt-in:
 //
 //	TARE_TEST_PROMETHEUS=http://localhost:9090 go test ./internal/metrics -run LivePrometheus -v
+//
+// TARE_TEST_COMPARE=<dir> writes every value, Prometheus' next to tare's,
+// to <dir>/cpuwait-compare-<eval>.tsv.
 //
 // TARE_TEST_WINDOW sets the window (default 30d); TARE_TEST_EVAL a comma
 // separated list of eval times in Unix milliseconds (default 5 minutes ago,
@@ -304,6 +399,11 @@ func TestCPUWaitFromSeriesMatchesLivePrometheus(t *testing.T) {
 		t.Run(c.Name, func(t *testing.T) {
 			checkAgainstPromQL(t, a, func(name string) []byte { return c.PromQL[name] }, false)
 			t.Logf("%d containers with stretches, %d with a normal, %d with candidates", len(a.stretches), len(a.normal), len(a.candidates))
+			if dir := os.Getenv("TARE_TEST_COMPARE"); dir != "" {
+				path := filepath.Join(dir, "cpuwait-compare-"+at+".tsv")
+				writeComparison(t, path, a, func(name string) []byte { return c.PromQL[name] })
+				t.Logf("side by side: %s", path)
+			}
 		})
 		record = append(record, c)
 	}
