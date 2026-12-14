@@ -46,7 +46,7 @@ func replayPod(ns, name, node, mem string, sel map[string]string, owner *metav1.
 	return p
 }
 
-// The lab of KNOWN-FAILURES 71: a report scoped to "app" (-n app), whose one
+// The lab of KNOWN-FAILURES 73: a report scoped to "app" (-n app), whose one
 // movable pod sits alone on n2. n1 looks almost empty from inside "app", but
 // "infra" holds 3Gi of it. A replay that packs only the scoped pods moves the
 // app's 2Gi onto n1 and calls n2 emptiable; the scheduler would refuse.

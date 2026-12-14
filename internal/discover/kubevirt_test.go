@@ -442,7 +442,7 @@ func TestVMControllerAboveIsRead(t *testing.T) {
 	}
 }
 
-// KNOWN-FAILURES 72: a migration's source pod stays Completed on the old node.
+// KNOWN-FAILURES 74: a migration's source pod stays Completed on the old node.
 // It is still read (its samples are the VM's history) but marked Finished.
 func TestCompletedLauncherIsFinished(t *testing.T) {
 	old := launcher("vms", "virt-launcher-db-old", "db", "compute")

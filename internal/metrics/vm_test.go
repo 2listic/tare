@@ -153,7 +153,7 @@ func TestPreflightVMsCountsSeries(t *testing.T) {
 // virt-handler reports a VMI from the node it runs on, so a live migration
 // continues it as a different series. A count over the window must add the
 // series up: the max was one node's share, 196 of 300 samples after two
-// migrations on the lab (KNOWN-FAILURES 61).
+// migrations on the lab (KNOWN-FAILURES 63).
 func TestVMSampleCountsAddUpTheNodesSeries(t *testing.T) {
 	var n int
 	for _, q := range vmQueries([]string{"vms"}, 7*24*time.Hour) {

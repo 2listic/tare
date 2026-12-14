@@ -25,7 +25,8 @@ func Demo(window time.Duration, label string) *Report {
 	const seed = 21
 	origin := time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC) // a Monday
 
-	c := simulate.NewCluster("demo", origin, seed, append(simulate.Catalog(), simulate.VMCatalog()...)...)
+	c := simulate.NewCluster("demo", origin, seed,
+		append(append(simulate.Catalog(), simulate.StarvedAPI), simulate.VMCatalog()...)...)
 	// Deliberately generous, which is how a container arrives at this tool:
 	// over-provisioned, so its true demand is visible.
 	for _, d := range simulate.Catalog() {
@@ -34,6 +35,12 @@ func Demo(window time.Duration, label string) *Report {
 			MemRequest: 4 << 30, MemLimit: 8 << 30,
 		})
 	}
+	// Except one. A demo where every row is a shrink shows none of the
+	// pressure evidence the README leads with.
+	c.SetAllocation(simulate.StarvedAPI.Name, simulate.Allocation{
+		CPURequest: 0.1, CPULimit: 0.2,
+		MemRequest: 256 << 20, MemLimit: 256 << 20,
+	})
 	// A VM's pod is sized by KubeVirt from its spec, not by its author, so
 	// the VMs get what KubeVirt would derive rather than the generous
 	// allocation above.

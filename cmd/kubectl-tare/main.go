@@ -230,15 +230,19 @@ func runCluster(sub string, o *options, namespaces []string) error {
 	}
 
 	progressf("querying %s over %s", srcLabel, windowNote)
+	// The queries are instant queries at the server's now; this is the same
+	// moment to within the time the queries take.
+	observedAt := time.Now()
 	obs, err := src.Observe(namespaces, window)
 	if err != nil {
 		return fail(err)
 	}
+	observeGPUs(src, containers, obs, namespaces, window)
 	coverage, covCounts := coverageNote(containers, obs)
 
 	constraints := kc.LoadConstraints(ctx, namespaces)
 	cluster := analyze.Cluster{Constraints: constraints, Nodes: inv, NodeUtil: observeNodes(src, inv, window),
-		VMs: observeVMs(src, containers, namespaces, window)}
+		VMs: observeVMs(src, containers, namespaces, window), Now: observedAt}
 	findings := analyze.RunWithCluster(containers, obs, cluster, window, analyze.DefaultThresholds())
 
 	rep := &report.Report{
@@ -333,6 +337,39 @@ func observeNodes(src metrics.Source, inv discover.Inventory, window time.Durati
 	return out
 }
 
+// observeGPUs attaches device use to the observations of containers that hold
+// a GPU. Optional, like observeNodes, and asked only when some container
+// requests one, so a cluster without GPUs gets no GPU gaps in its report. The
+// holder set comes from here because only the API server knows which pods were
+// allocated a device; the metrics backend needs it to attribute series whose
+// owner labels are ambiguous. A device of a container with no observation at
+// all is dropped: that container is NO-DATA whatever its GPU did.
+func observeGPUs(src metrics.Source, containers []discover.Container, obs map[metrics.Key]*metrics.Observation,
+	namespaces []string, window time.Duration) {
+	g, ok := src.(metrics.GPUObserver)
+	if !ok {
+		return
+	}
+	holders := map[metrics.Key]bool{}
+	for _, c := range containers {
+		if c.GPUs > 0 {
+			holders[metrics.Key{Namespace: c.Namespace, Pod: c.Pod, Container: c.Name}] = true
+		}
+	}
+	if len(holders) == 0 {
+		return
+	}
+	byKey, err := g.ObserveGPUs(holders, namespaces, window)
+	if err != nil {
+		return
+	}
+	for k, o := range byKey {
+		if ob := obs[k]; ob != nil {
+			ob.GPU = &o
+		}
+	}
+}
+
 // observeVMs reads virt-handler's per-VMI series, only when the inventory
 // holds a KubeVirt VM: on any other cluster every one of them would be an
 // absent signal in the report header, about a component nobody runs.
@@ -362,7 +399,7 @@ func replayNodes(ctx context.Context, kc *discover.Client, inv discover.Inventor
 	// handed out the room the others occupy: with -n, a VM "fitted" beside
 	// another on a node whose DaemonSets and infrastructure pods the replay
 	// never saw, and a node was reported as emptiable that the scheduler
-	// would refuse to empty (KNOWN-FAILURES 71). So the pods and budgets are
+	// would refuse to empty (KNOWN-FAILURES 73). So the pods and budgets are
 	// read cluster-wide whatever the scope; only the scoped workloads have
 	// findings, so only they are resized, and the rest are packed as they are.
 	pdbs := kc.PDBs(ctx, nil)
