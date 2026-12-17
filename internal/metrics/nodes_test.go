@@ -113,8 +113,8 @@ func TestObserveNodesWithNoNodesSkipsTheQuery(t *testing.T) {
 	if _, err := p.ObserveNodes(nil, time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.seen) != 0 {
-		t.Errorf("no nodes means nothing to ask about, but %d queries were sent", len(f.seen))
+	if len(f.queries()) != 0 {
+		t.Errorf("no nodes means nothing to ask about, but %d queries were sent", len(f.queries()))
 	}
 }
 

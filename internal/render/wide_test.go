@@ -213,6 +213,8 @@ func TestCodesAreStable(t *testing.T) {
 		analyze.CPUThrottled:     "CPU_THROTTLED",
 		analyze.VPAManaged:       "VPA_MANAGES_WORKLOAD",
 		analyze.UnschedulableCPU: "UNSCHEDULABLE_CPU",
+
+		analyze.RestartChurnSettled: "RESTART_CHURN_SETTLED",
 	} {
 		if string(code) != want {
 			t.Errorf("code renamed to %q, was %q: a filter on the old name now silently matches nothing", code, want)

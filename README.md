@@ -83,7 +83,7 @@ kubectl tare report --explain                  # the sentence behind every code
 kubectl tare report -o wide                    # every section: evidence, gpus, totals, nodes, commitment
 kubectl tare report -o patch > fix.sh          # kubectl patch commands to review and run
 kubectl tare report -o html > report.html      # one self-contained file for whoever approves
-kubectl tare report -o tui                     # browse findings, with per-row CPU/memory plots
+kubectl tare report -o tui                     # browse findings, with per-row CPU/memory plots; ? shows the keys and what each verdict means
 kubectl tare report -o json                    # raw numbers, for a pipeline
 kubectl tare report --redact                   # hash every name before sending it out
 kubectl tare report --demo                     # simulated workloads, real analyzer, no cluster
@@ -106,6 +106,10 @@ stdout is data, stderr is the summary and warnings. Sections start with
 evidence codes are a stable API.
 
 `--prometheus <url>` overrides discovery; `--timeout 30m` for large clusters;
+`--prom-concurrency N` (default 6) is how many Prometheus queries each batch
+sends at once (the main set, the CPU wait set and the node and VM sets run side
+by side, so a little more than N can be in flight), all evaluated at the same
+instant, so the report does not depend on it;
 `--node-watts` and `--grid-intensity` add an energy/CO2 estimate to `-o wide`.
 
 ## Permissions
@@ -123,6 +127,18 @@ what it lost; `kubectl tare check` tells you which.
   and no GPU view in `-o html`.
 - No latency/SLO input, no Spark/Flink, init containers or pod-level resources.
   Nothing is applied automatically.
+- **KubeVirt VM verdicts are experimental.** VMs are sized in VM terms (vCPUs,
+  guest memory, `vm/` rows, `-o patch` on the VirtualMachine), but so far only
+  against the simulator and one small lab cluster, never a production one. The
+  VM thresholds (vCPU delay, guest swap and major faults, the guest shrink
+  ratio) are chosen with margin, not swept like the container ones, and the
+  `kubevirt_vmi_*` queries, the vCPU `state` label value and the migration
+  labels are written from KubeVirt's metric reference. Guest memory is only
+  lowered on the guest's own report (balloon driver), vCPU counts are advice
+  only, and a VM sized by an instancetype or managed by a VirtualMachinePool or
+  VirtualMachineInstanceReplicaSet is not patched. Review every VM change by
+  hand. `kubectl tare report --explain` prints what each VM evidence code
+  (`VM_*`) means.
 
 ## Development
 

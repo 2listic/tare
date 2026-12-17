@@ -154,7 +154,13 @@ func TestOrdinaryRestartsKeepTheTrend(t *testing.T) {
 }
 
 func mentionsGrowth(f analyze.Finding) bool {
-	for _, r := range analyze.ReasonTexts(f.Reasons) {
+	for _, rs := range f.Reasons {
+		// The pod a reason names is not prose: "slow-leaker-..." says nothing
+		// about growth.
+		r := rs.Text
+		if rs.Subject != "" {
+			r = strings.ReplaceAll(r, rs.Subject, "")
+		}
 		if strings.Contains(r, "grew") || strings.Contains(r, "growth") || strings.Contains(r, "leak") {
 			return true
 		}

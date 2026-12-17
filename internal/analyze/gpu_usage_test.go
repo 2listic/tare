@@ -266,3 +266,50 @@ func TestGPUIdleNeedsEveryReplicaMeasured(t *testing.T) {
 		t.Errorf("totals: %d idle, %d unmeasured of %d; want 0 idle, 2 unmeasured", s.GPUsIdle, s.GPUsUnmeasured, s.GPUsHeld)
 	}
 }
+
+// TestGPUIdleNeedsEveryReplicaMeasured's twin, with the unmeasured pod
+// finished (evicted, or replaced by a rollout). It holds no device any more,
+// so it is not a replica nobody measured, and the running replica's idle
+// device is the workload's whole GPU story.
+func TestFinishedPodIsNotAnUnmeasuredGPUReplica(t *testing.T) {
+	now := float64(time.Now().Unix())
+	from := now - gpuWindow.Seconds()
+	var cons []discover.Container
+	obs := map[metrics.Key]*metrics.Observation{}
+	for i, pod := range []string{"worker-0", "worker-1"} {
+		k := metrics.Key{Namespace: "gpu-lab", Pod: pod, Container: "worker"}
+		c := discover.Container{Namespace: k.Namespace, Pod: k.Pod, Name: k.Container,
+			Workload: "Deployment/worker", WorkloadKind: "Deployment", Node: "gpu-0",
+			CPURequest: 1000, MemRequest: 256 << 20, MemLimit: 256 << 20, GPUs: 1, GPUResource: "nvidia.com/gpu"}
+		if i == 1 {
+			// Finished pods hold no node, and dcgm-exporter has nothing on it.
+			c.Node, c.Finished = "", true
+		}
+		cons = append(cons, c)
+		o := &metrics.Observation{Key: k, CPUUsageP95: 0.001, CPUUsageMax: 0.001, CPUSteadyMax: 0.001,
+			MemWorkingSet: 64 << 20, MemP95: 64 << 20, MemEarly: 64 << 20, MemLate: 64 << 20,
+			Samples: int(gpuWindow.Seconds() / 15), FirstSeen: from, LastSeen: now}
+		for _, s := range []metrics.Signal{metrics.SigCPUUsage, metrics.SigCPUPeak, metrics.SigMemory, metrics.SigMemP95,
+			metrics.SigPSI, metrics.SigPSIAvg, metrics.SigMemTrend, metrics.SigOOM, metrics.SigRestarts} {
+			o.Mark(s)
+		}
+		if i == 0 {
+			o.GPU = fullSpan(metrics.GPUObservation{IdleDevices: []string{"GPU-0"}})
+		}
+		obs[k] = o
+	}
+	node := discover.Node{Name: "gpu-0", Cores: 16, AllocCPU: 16000, AllocMem: 15 << 30,
+		Schedulable: true, Arch: "amd64", GPUs: 1, GPUResource: "nvidia.com/gpu"}
+	fs := analyze.RunWithCluster(cons, obs, analyze.Cluster{Nodes: discover.Inventory{Nodes: []discover.Node{node}}},
+		gpuWindow, analyze.DefaultThresholds())
+	if len(fs) != 1 {
+		t.Fatalf("got %d findings", len(fs))
+	}
+	got := codes(fs[0])
+	if slices.Contains(got, analyze.GPUNotMeasured) {
+		t.Errorf("a finished pod counted as an unmeasured GPU replica: %v", got)
+	}
+	if !slices.Contains(got, analyze.GPUIdle) {
+		t.Errorf("want GPU_IDLE from the one running replica, measured idle: %v", got)
+	}
+}

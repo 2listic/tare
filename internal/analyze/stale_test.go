@@ -148,3 +148,23 @@ func TestStaleCountsReplicasWithUnknownAge(t *testing.T) {
 		t.Error("confidence fell to low though one replica's age is unknown, not stale")
 	}
 }
+
+// TestOneStaleReplicaHoldsTheReduction's twin, with the silent pod finished:
+// a live migration's source pod (KNOWN-FAILURES 74) or an evicted one. It
+// stopped reporting because it stopped, so its two-day-old newest sample is
+// history, not a replica gone silent, and must not hold the reduction.
+func TestFinishedPodIsNotStale(t *testing.T) {
+	now := time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)
+	f := runAt(now,
+		func() (discover.Container, *metrics.Observation) { return wasteful(now.Add(-3*time.Minute), "a") },
+		func() (discover.Container, *metrics.Observation) {
+			c, o := wasteful(now.Add(-2*24*time.Hour), "b")
+			c.Finished = true
+			return c, o
+		},
+	)
+	if hasCode(f, analyze.MetricsStale) || f.Verdict != analyze.Waste {
+		t.Fatalf("a pod finished 2 days ago beside a reporting one: got %s %v, want WASTE and no %s",
+			f.Verdict, f.Reasons, analyze.MetricsStale)
+	}
+}

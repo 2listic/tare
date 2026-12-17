@@ -63,6 +63,10 @@ func decide(f *Finding, window time.Duration, th Thresholds) {
 	f.RecMemLimit = memLimitFor(f.RecMem, th)
 	holdCPUForGPU(f, window, th)
 
+	churning := churnHolds(f, th)
+	if f.churnMemHeld {
+		ratchetMem(f, th)
+	}
 	switch {
 	case st.any():
 		holdStarved(f, th, st)
@@ -70,10 +74,10 @@ func decide(f *Finding, window time.Duration, th Thresholds) {
 		// keeps restarting must not have the other one reduced either: a
 		// CPU-throttled container with 34 restarts was being told to cut
 		// memory sized from the samples of a container that kept dying.
-		if f.Restarts >= th.RestartChurn {
+		if churning {
 			holdRestartChurn(f, th, st)
 		}
-	case f.Restarts >= th.RestartChurn:
+	case churning:
 		holdRestartChurn(f, th, starved{})
 	default:
 		if idleReason := isIdle(f, window, th); idleReason != nil {
@@ -93,6 +97,18 @@ func decide(f *Finding, window time.Duration, th Thresholds) {
 // early and fails the ratio test on its own.
 func detectLeak(f *Finding, th Thresholds) bool {
 	if !f.hasSignal(metrics.SigMemTrend) || f.MemEarly <= 0 || f.MemLate <= f.MemEarly*th.LeakRatio {
+		return false
+	}
+	// A VM's compute container is QEMU, and QEMU's resident memory is every
+	// guest page that has ever been touched. It grows as the guest's page
+	// cache fills and never gives a page back without a balloon, so a guest
+	// using a fraction of its memory reads as a leak against its own boot.
+	if f.VM != nil {
+		f.Reasons = append(f.Reasons, measured(VMRSSTouched, f.MemLate, f.MemEarly, Bytes, fmt.Sprintf(
+			"QEMU's resident memory grew from %s to %s across the window. For a VM that is the guest touching "+
+				"pages it had not touched before (page cache, a burst, a Windows guest zeroing memory at boot), "+
+				"not a leak: resident pages are only returned through the balloon. It is not read as guest use either.",
+			HumanBytes(int64(f.MemEarly)), HumanBytes(int64(f.MemLate)))))
 		return false
 	}
 	f.Verdict = Leaking
@@ -197,6 +213,16 @@ func assessSaturation(f *Finding, th Thresholds) starved {
 		f.Reasons = append(f.Reasons, measured(CPUThrottled, f.ThrottlePeak, th.ThrottleRatio, Ratio, fmt.Sprintf(
 			"CFS throttling peaks at %.1f%% of scheduling periods against a %.1f%% threshold (window mean %.1f%%), while using %.0f%% of its allocation",
 			f.ThrottlePeak*100, th.ThrottleRatio*100, f.Throttle*100, util*100)))
+	}
+
+	// A VM's vCPUs waiting on the host run queue is the hypervisor's own
+	// measure of the same stall, and it exists where PSI does not.
+	if !st.cpu && f.vcpuDelayStalled(th) && wantsCPU {
+		f.Verdict, st.cpu = Saturated, true
+		f.Reasons = append(f.Reasons, measured(VMVCPUDelay, f.VMObs.VCPUDelayAvg, th.PSIWaiting, SecPerSec, fmt.Sprintf(
+			"the VM's vCPUs each waited %.3f s/s for a host CPU on average (worst minute %.3f) against a %.3f threshold, "+
+				"while using %.0f%% of its allocation: the guest is being denied host CPU",
+			f.VMObs.VCPUDelayAvg, f.VMObs.VCPUDelayMax, th.PSIWaiting, util*100)))
 	}
 
 	// A throttled container's stalls are its own quota, however low its
@@ -327,6 +353,12 @@ func stretchesDuration(n int) string {
 		return fmt.Sprintf("%.0fh", d.Hours())
 	}
 	return fmt.Sprintf("%.0fm", d.Minutes())
+}
+
+// vcpuDelayStalled reports a VM whose vCPUs waited for host CPU above the
+// pressure threshold, on the window mean.
+func (f *Finding) vcpuDelayStalled(th Thresholds) bool {
+	return f.hasSignal(metrics.SigVMVCPUDelay) && f.VMObs != nil && f.VMObs.VCPUDelayAvg > th.PSIWaiting
 }
 
 // psiStalled reports CPU pressure above the threshold at its worst bucket.
@@ -559,9 +591,7 @@ func holdRestartChurn(f *Finding, th Thresholds, held starved) {
 	if !held.any() {
 		f.Verdict = Unverified
 	}
-	f.Reasons = append(f.Reasons, measured(RestartChurn, f.Restarts, float64(th.RestartChurn), Count, fmt.Sprintf(
-		"container restarted %.0f times in the window, so its usage describes a container that kept dying rather than one running at this size; no reduction is proposed. A kill during container init is never recorded as an OOM event, so the absence of one is not evidence that this allocation is adequate.",
-		f.Restarts)))
+	f.Reasons = append(f.Reasons, measuredAbout(RestartChurn, f.RestartPod, f.Restarts, float64(th.RestartChurn), Count, churnHeldText(f, th)))
 	if !held.cpu {
 		ratchetCPU(f)
 	}
@@ -595,7 +625,7 @@ func classifyWaste(f *Finding, th Thresholds) {
 		return
 	}
 	wastedCPU := !f.cpuHeldForGPU && f.CPURequest > 0 && f.CPUUsageP95*1000 < float64(f.CPURequest)*th.WasteRatio
-	wastedMem := f.MemRequest > 0 && f.MemUsageMax < float64(f.MemRequest)*th.WasteRatio
+	wastedMem := !f.churnMemHeld && f.MemRequest > 0 && f.MemUsageMax < float64(f.MemRequest)*th.WasteRatio
 	if !wastedCPU && !wastedMem {
 		f.Verdict = Healthy
 		noteLoweredLimits(f)
