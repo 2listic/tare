@@ -288,7 +288,9 @@ func interpolatedQuantile(xs []float64, q float64) float64 {
 	s := append([]float64(nil), xs...)
 	sort.Float64s(s)
 	n := float64(len(s))
-	rank := q * (n - 1)
+	// float64() stops arm64 from fusing rank into weight below (an FMA),
+	// which drifts an ULP from Prometheus, which does not fuse it.
+	rank := float64(q * (n - 1))
 	lower := math.Max(0, math.Floor(rank))
 	upper := math.Min(n-1, lower+1)
 	weight := rank - math.Floor(rank)
