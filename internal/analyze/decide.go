@@ -64,6 +64,9 @@ func decide(f *Finding, window time.Duration, th Thresholds) {
 	holdCPUForGPU(f, window, th)
 
 	churning := churnHolds(f, th)
+	if f.churnMemHeld {
+		ratchetMem(f, th)
+	}
 	switch {
 	case st.any():
 		holdStarved(f, th, st)
@@ -622,7 +625,7 @@ func classifyWaste(f *Finding, th Thresholds) {
 		return
 	}
 	wastedCPU := !f.cpuHeldForGPU && f.CPURequest > 0 && f.CPUUsageP95*1000 < float64(f.CPURequest)*th.WasteRatio
-	wastedMem := f.MemRequest > 0 && f.MemUsageMax < float64(f.MemRequest)*th.WasteRatio
+	wastedMem := !f.churnMemHeld && f.MemRequest > 0 && f.MemUsageMax < float64(f.MemRequest)*th.WasteRatio
 	if !wastedCPU && !wastedMem {
 		f.Verdict = Healthy
 		noteLoweredLimits(f)

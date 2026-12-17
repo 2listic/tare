@@ -93,6 +93,42 @@ func TestSettledChurnWithKnownNonMemoryCauseIsSized(t *testing.T) {
 	}
 }
 
+// An app error is not a kernel OOM kill, but a runtime that enforces its own
+// heap exits on its own when it runs out: a JVM with ExitOnOutOfMemoryError
+// exits 3, a V8 heap abort 134, a Python MemoryError 1, a Go out-of-memory
+// fatal error 2. Settled, such churn releases CPU to be sized and never
+// reduces memory, which was sized from usage the crashes cut short. A clean
+// exit is the control: its memory is reduced, so the hold is what differs.
+func TestSettledAppErrorNeverReducesMemory(t *testing.T) {
+	c := churnContainer()
+	for _, exit := range []float64{1, 2, 3, 134, 143} {
+		t.Run(fmt.Sprintf("exit %.0f", exit), func(t *testing.T) {
+			f := runOne(t, c, churnObs(96*time.Hour, "Error", exit), analyze.Cluster{})
+			if f.Verdict == analyze.Unverified || f.Has(analyze.RestartChurn) {
+				t.Fatalf("verdict %s: settled churn should still be released for CPU: %v", f.Verdict, analyze.ReasonTexts(f.Reasons))
+			}
+			if f.RecMem < c.MemRequest || f.RecMemLimit < c.MemLimit {
+				t.Errorf("memory reduced to %d/%d from %d/%d after an exit that does not rule memory out",
+					f.RecMem, f.RecMemLimit, c.MemRequest, c.MemLimit)
+			}
+			if f.Has(analyze.MemUnderused) {
+				t.Errorf("MEM_UNDERUSED claimed for memory tare will not reduce")
+			}
+			if f.RecCPU >= c.CPURequest {
+				t.Errorf("CPU not sized: %dm from %dm", f.RecCPU, c.CPURequest)
+			}
+			r, _ := reasonWith(f, analyze.RestartChurnSettled)
+			if !strings.Contains(r.Text, "memory is not reduced") {
+				t.Errorf("settled reason does not say memory is held: %s", r.Text)
+			}
+		})
+	}
+	f := runOne(t, c, churnObs(96*time.Hour, "Completed", 0), analyze.Cluster{})
+	if f.RecMem >= c.MemRequest {
+		t.Errorf("control: a clean exit should have its memory sized, got %d from %d", f.RecMem, c.MemRequest)
+	}
+}
+
 // Every case here is one tare cannot rule memory out for, or one still
 // happening. Each must be held exactly as before: UNVERIFIED, and never a
 // memory reduction.

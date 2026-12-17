@@ -111,6 +111,9 @@ type Finding struct {
 	RestartCause string
 	// churn is every restarting pod's detail, for decide.
 	churn churnEvidence
+	// churnMemHeld: restart churn was released as an app error, which says
+	// nothing about memory, so memory is not reduced (see churnHolds).
+	churnMemHeld bool
 
 	Ceilings []ceilings.Ceiling
 

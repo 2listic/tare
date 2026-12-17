@@ -201,6 +201,18 @@ func churnHolds(f *Finding, th Thresholds) bool {
 	if !rp.settled(end, th) || f.OOMKilled {
 		return true
 	}
+	// An app error is not a kernel OOM kill, but it is not "not memory"
+	// either: a runtime enforcing its own heap exits on its own, with no OOM
+	// event and no 137 (a JVM with ExitOnOutOfMemoryError exits 3, a V8 heap
+	// abort 134, a Python MemoryError 1, a Go out-of-memory fatal error 2).
+	// Its CPU is sized; its memory is not reduced.
+	if rp.cause() == causeAppError {
+		f.churnMemHeld = true
+		f.Reasons = append(f.Reasons, measuredAbout(RestartChurnSettled, rp.pod, rp.restarts, float64(th.RestartChurn), Count, fmt.Sprintf(
+			"%s. That is at least %s before the end of the data and the kernel did not kill it (%s), so the restarts are treated as history and its CPU is sized from its usage. Its memory is not reduced: a runtime that enforces its own heap exits on its own when it runs out, with no OOM event (a JVM with ExitOnOutOfMemoryError exits 3, a heap abort 134, a Python MemoryError 1), so this exit code does not rule memory out. If it starts restarting again, the next run holds it as RESTART_CHURN.",
+			describeRestart(rp, end), age(th.RestartQuiet.Seconds()), causeText(rp, th))))
+		return false
+	}
 	f.Reasons = append(f.Reasons, measuredAbout(RestartChurnSettled, rp.pod, rp.restarts, float64(th.RestartChurn), Count, fmt.Sprintf(
 		"%s. That is at least %s before the end of the data and the cause is not memory (%s), so the restarts are treated as history and the container is sized from its usage. If it starts restarting again, the next run holds it as RESTART_CHURN.",
 		describeRestart(rp, end), age(th.RestartQuiet.Seconds()), causeText(rp, th))))
