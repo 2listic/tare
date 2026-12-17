@@ -1719,8 +1719,8 @@ reason, the most recent wins) and exit code, and, for a pod that no longer
 exists, its node (`kube_pod_info`). A container is released, and sized, only
 when every pod that churned restarted last at least `RestartQuiet` (72h) before
 the end of the data AND for a cause known not to be memory: `Completed` with
-exit 0, or `Error` with a known exit code other than 137 or 128. It gets
-`RESTART_CHURN_SETTLED`. Everything else is held as before: a recent restart,
+exit 0, or `Error` with a known exit code other than 137 or 128 (CPU only:
+see 79). It gets `RESTART_CHURN_SETTLED`. Everything else is held as before: a recent restart,
 `OOMKilled` or an OOM event, `StartError`/`ContainerCannotRun`/128 (how an
 OOMKill during init shows up, the slow-leaker of the original churn hold),
 137 without an OOM event, and any metric missing. Unknown is never "not
@@ -1733,6 +1733,81 @@ and `--redact` hashes the pod and node. `TestSettledChurnWithKnownNonMemoryCause
 **Cost:** five more queries per report, and one more when anything restarted.
 A cluster whose kube-state-metrics predates the exit-code metric releases
 nothing, which is today's behaviour.
+
+## 77. A VM whose VirtualMachine could not be read was patched anyway
+
+**Looked like:** a `kubectl patch vm` the webhook rejected, or one that applied
+and changed nothing on the pod while the report counted the saving.
+
+**Was actually:** listing VirtualMachines is a separate RBAC rule from VMIs,
+and its failure is only a warning. `vmFor` then fills the VM from the VMI
+alone: `Instancetype` empty, every `Authored*` field zero. `AuthoredKnown` said
+so, and nothing read it, so the instancetype refusal was skipped and the patch
+could not lower an authored `requests.memory` beside the guest.
+
+**Fixed by:** `vmPatchable` refuses a VM whose `AuthoredKnown` is false, and
+says why. `TestVMPatchable`.
+
+## 78. The `vms` section printed recommendations tare had disowned
+
+**Looked like:** `8.0Gi>2.0Gi` in `-o wide`'s `vms` section for a VM twenty
+minutes old.
+
+**Was actually:** `decideVM` sets `RecGuestMem` and `RecVCPUs`; the later holds
+(too young, stale, a signal gap) turn the verdict into `UNVERIFIED` and leave
+the numbers. The container table prints the verdict beside its number; the
+`vms` section has no verdict column, so the number stood alone.
+
+**Fixed by:** the section prints a change only for `SATURATED`, `WASTE` and
+`HEALTHY`, the verdicts `Patchable` accepts; anything else shows the current
+size. `TestVMSectionShowsNoRecommendationTareDoesNotStandBehind`.
+
+## 79. A runtime's own out-of-memory exit released the memory it ran out of
+
+**Looked like:** nothing on the lab. A JVM run with `ExitOnOutOfMemoryError`,
+restarting with exit code 3, would be `RESTART_CHURN_SETTLED` four days later
+and given a memory reduction, with a reason saying the cause "is not memory".
+
+**Was actually:** 76 counted every `Error` exit other than 137 and 128 as
+known not to be memory. A runtime that enforces its own heap exits on its own
+when it runs out, with no kernel OOM kill and so no OOM event and no 137: a
+JVM with `ExitOnOutOfMemoryError` exits 3, a V8 heap abort 134, a Python
+`MemoryError` 1, a Go out-of-memory fatal error 2. The usage it was sized from
+is the usage the crashes cut short. The same shape as the original churn hold:
+the absence of an OOM event read as evidence.
+
+**Fixed by:** an app error still releases the churn for CPU, which it says
+nothing against, and memory is held at its request (`ratchetMem`) and is not
+`MEM_UNDERUSED`; the settled reason says so. A clean exit 0 and a corroborated
+node event still release both. `TestSettledAppErrorNeverReducesMemory`, with
+exit 0 as its control.
+
+## 80. A fast laptop clock would read the whole cluster as unmeasured
+
+**Looked like:** nothing yet: found in review of #19.
+
+**Was actually:** #19 pinned every instant query to one time, and took it from
+the client's clock. Before, instant queries were evaluated at the server's
+now. A client more than the 5m lookback ahead of Prometheus finds no sample
+for any gauge or counter, and every signal reads as absent, not as an error.
+
+**Fixed by:** the run is pinned to Prometheus' own `time()`, asked without a
+`time` parameter; the client's clock is used only if that call fails, and then
+the next query fails the same way and says so.
+`TestServerTimeIsPrometheusClockNotOurs`, `TestServerTimeRefusesAnythingButAScalar`.
+
+## 81. The CPU wait rule's own test failed on arm64
+
+**Looked like:** `TestCPUWaitFromSeriesMatchesPromQL` failing on every Apple
+Silicon Mac: `computed 0.5876011249144719, Prometheus 0.587601124914472`.
+
+**Was actually:** the Go compiler on arm64 fused `rank := q*(n-1)` into
+`weight := rank - floor(rank)` as one FMSUB, so `weight` kept bits Prometheus,
+which does not fuse it, rounds away. One ULP, bit-exact test. The shipped
+darwin/arm64 and linux/arm64 binaries carried the same drift.
+
+**Fixed by:** `rank := float64(q * (n - 1))`; an explicit conversion forbids
+the fusion. `go tool objdump` on the package shows no other fused operation.
 
 ## Open, and not yet solved
 
