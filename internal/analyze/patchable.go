@@ -62,6 +62,14 @@ func vmPatchable(f Finding) (bool, string) {
 	if f.VM == nil {
 		return false, "the VirtualMachine behind this pod could not be read, so there is no VM spec to change"
 	}
+	// Only the VMI was read. Its spec is KubeVirt's rendering, not what the
+	// VirtualMachine authors: an instancetype, or a pod memory request written
+	// beside the guest, is not visible in it. A patch built from it can be
+	// rejected, or apply while the pod request it claims to lower stays put.
+	if !f.VM.AuthoredKnown {
+		return false, "the VirtualMachine could not be read, only its running instance: tare cannot see whether it uses " +
+			"an instancetype or sets its own pod resources, so a patch could be rejected or change nothing"
+	}
 	if f.VM.Instancetype != "" {
 		return false, fmt.Sprintf("its CPU and memory come from instancetype %s, and KubeVirt rejects a VM that sets them beside one: change the instancetype", f.VM.Instancetype)
 	}

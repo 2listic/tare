@@ -93,7 +93,7 @@ func vcpuCell(f analyze.Finding) string {
 	if f.VM == nil || f.VM.VCPUs == 0 {
 		return ""
 	}
-	if f.RecVCPUs == 0 || f.RecVCPUs == f.VM.VCPUs {
+	if !vmRecShown(f) || f.RecVCPUs == 0 || f.RecVCPUs == f.VM.VCPUs {
 		return strconv.FormatInt(f.VM.VCPUs, 10)
 	}
 	return fmt.Sprintf("%d>%d", f.VM.VCPUs, f.RecVCPUs)
@@ -103,10 +103,21 @@ func guestCell(f analyze.Finding) string {
 	if f.VM == nil || f.VM.GuestMemory == 0 {
 		return ""
 	}
-	if g, ok := analyze.VMGuestChange(f); ok {
+	if g, ok := analyze.VMGuestChange(f); ok && vmRecShown(f) {
 		return Human(f.VM.GuestMemory) + ">" + Human(g)
 	}
 	return Human(f.VM.GuestMemory)
+}
+
+// vmRecShown: the vms section has no verdict column, so a number there
+// stands alone. Only verdicts tare stands behind print one; a VM held at
+// UNVERIFIED (too young, stale, a signal gap) shows its current size, which reads as "change nothing".
+func vmRecShown(f analyze.Finding) bool {
+	switch f.Verdict {
+	case analyze.Saturated, analyze.Waste, analyze.Healthy:
+		return true
+	}
+	return false
 }
 
 func vmRSS(f analyze.Finding) int64 {

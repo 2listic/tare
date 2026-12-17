@@ -137,7 +137,7 @@ func vmContainer(pod string) discover.Container {
 		CPURequest: 400, MemRequest: 8*gib + 250<<20, QoS: "Burstable",
 		VM: &discover.VMSpec{VM: "db", VMI: "db", VCPUs: 4, GuestMemory: 8 * gib,
 			LiveMigratable: true, LiveMigratableKnown: true, EvictionStrategy: "LiveMigrate",
-			CPUAllocationRatio: 10, MemoryOvercommit: 100},
+			CPUAllocationRatio: 10, MemoryOvercommit: 100, AuthoredKnown: true},
 	}
 }
 
@@ -331,6 +331,16 @@ func TestVMPatchable(t *testing.T) {
 	vmi.Workload = "VirtualMachineInstance/db"
 	if ok, _ := analyze.Patchable(vmi); ok {
 		t.Errorf("a bare VMI is not patched")
+	}
+	// The VirtualMachine list was denied: only the VMI was read, and its
+	// instancetype, if any, is invisible. Instancetype is empty here, as it
+	// is then, so the instancetype refusal cannot be what stops it.
+	unread := f
+	uvm := *f.VM
+	uvm.AuthoredKnown, uvm.Instancetype = false, ""
+	unread.VM = &uvm
+	if ok, why := analyze.Patchable(unread); ok || !strings.Contains(why, "could not be read") {
+		t.Errorf("a VM whose VirtualMachine was not read is not patched: ok=%v %q", ok, why)
 	}
 }
 

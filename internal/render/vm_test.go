@@ -16,7 +16,7 @@ func vmFinding() analyze.Finding {
 		CPURequest: 400, RecCPU: 200, MemRequest: 8<<30 + 250<<20, RecMem: 2<<30 + 250<<20,
 		RecGuestMem: 2 << 30, VMOverhead: 250 << 20, RecVCPUs: 1, MemUsageMax: 6 << 30,
 		VM: &discover.VMSpec{VM: "db", VMI: "db", VCPUs: 4, GuestMemory: 8 << 30,
-			LiveMigratable: true, LiveMigratableKnown: true, EvictionStrategy: "LiveMigrate"},
+			LiveMigratable: true, LiveMigratableKnown: true, EvictionStrategy: "LiveMigrate", AuthoredKnown: true},
 		Reasons: []analyze.Reason{{Code: analyze.VMGuestMemOversized, Text: "the guest uses 1Gi"}},
 	}
 }
@@ -69,6 +69,20 @@ func TestWideShowsVMsOnlyWhenThereAreSome(t *testing.T) {
 	for _, want := range []string{"# section=vms", "vms/vm/db", "4>1", "8.0Gi>2.0Gi", "unmeasured", "# section=vm-density", "n1"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// The vms section has no verdict column: a VM held at UNVERIFIED (too young,
+// stale, a signal gap) keeps RecGuestMem and RecVCPUs from decideVM, and
+// printed them as if tare stood behind them.
+func TestVMSectionShowsNoRecommendationTareDoesNotStandBehind(t *testing.T) {
+	for _, v := range []analyze.Verdict{analyze.Unverified, analyze.NoData} {
+		f := vmFinding()
+		f.Verdict = v
+		out := capture(t, func(p *printer) { p.printVMs([]analyze.Finding{f}) })
+		if strings.Contains(out, "4>1") || strings.Contains(out, "8.0Gi>2.0Gi") {
+			t.Errorf("%s printed a recommendation:\n%s", v, out)
 		}
 	}
 }

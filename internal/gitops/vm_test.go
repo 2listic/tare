@@ -154,7 +154,7 @@ func TestPlanForAVM(t *testing.T) {
 	f := analyze.Finding{
 		Namespace: "vms", Workload: "VirtualMachine/db", Container: "compute", Verdict: analyze.Waste,
 		CPURequest: 400, RecCPU: 200, MemRequest: 8 << 30, RecMem: 2 << 30, RecGuestMem: 2 << 30,
-		VM: &discover.VMSpec{VM: "db", VMI: "db", VCPUs: 4, GuestMemory: 8 << 30, AuthoredMemRequest: 8 << 30},
+		VM: &discover.VMSpec{VM: "db", VMI: "db", VCPUs: 4, GuestMemory: 8 << 30, AuthoredMemRequest: 8 << 30, AuthoredKnown: true},
 	}
 	changes, skipped := Plan([]analyze.Finding{f})
 	if len(changes) != 1 || len(skipped) != 0 {
