@@ -102,6 +102,32 @@ func (p *Prom) query(expr string) ([]sample, error) {
 	return p.instantQuery(p.ctx(), expr)
 }
 
+// ServerTime is Prometheus' own clock: time() asked without a time
+// parameter, so the server evaluates it at its now. A run pinned to the
+// client's clock instead finds nothing when that clock runs ahead of the
+// server's by more than the 5m lookback, and every signal reads as absent.
+func (p *Prom) ServerTime(ctx context.Context) (time.Time, error) {
+	body, err := p.transport.Get(ctx, "/api/v1/query", url.Values{"query": {"time()"}})
+	if err != nil {
+		return time.Time{}, err
+	}
+	var r struct {
+		Status string `json:"status"`
+		Data   struct {
+			ResultType string `json:"resultType"`
+			Result     [2]any `json:"result"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &r); err != nil {
+		return time.Time{}, fmt.Errorf("decoding time(): %w", err)
+	}
+	ts, ok := r.Data.Result[0].(float64)
+	if r.Status != "success" || r.Data.ResultType != "scalar" || !ok || ts <= 0 {
+		return time.Time{}, fmt.Errorf("time() did not answer a scalar")
+	}
+	return time.UnixMilli(int64(math.Round(ts * 1000))), nil
+}
+
 // instantQuery asks expr at the run's evaluation time.
 func (p *Prom) instantQuery(ctx context.Context, expr string) ([]sample, error) {
 	raw, err := p.instantRaw(ctx, expr, p.evalTime())

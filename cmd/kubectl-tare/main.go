@@ -297,6 +297,13 @@ func gather(ctx context.Context, kc *discover.Client, o *options, namespaces []s
 		g.observedAt = time.Now()
 		prom, _ = src.(*metrics.Prom)
 		if prom != nil {
+			// Prometheus' clock, not ours: a laptop a few minutes fast
+			// would otherwise pin every instant query past the newest
+			// sample and read the whole cluster as unmeasured. If time()
+			// fails, the next query fails the same way and says so.
+			if at, err := prom.ServerTime(ctx); err == nil {
+				g.observedAt = at
+			}
 			prom.Concurrency, prom.Progress = o.promConcurrency, queryProgress
 			// Pinned before the first query (resolveWindow is one), so the
 			// stale check's clock and the data's are the same instant.
