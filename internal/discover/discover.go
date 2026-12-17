@@ -57,6 +57,12 @@ type Container struct {
 	GPUs        int64
 	GPUResource string
 
+	// Finished is a pod that has stopped (Succeeded or Failed) and holds no
+	// node any more. Its samples in the window are real history - a VM's
+	// migration source ran the guest until the switch-over - so it is still
+	// observed, but it is not where the workload runs and not one of its pods.
+	Finished bool
+
 	CPURequest int64 // millicores, 0 when unset
 	MemRequest int64 // bytes, 0 when unset
 	CPULimit   int64 // millicores, 0 when unset
@@ -71,6 +77,11 @@ type Container struct {
 
 	Spec          ceilings.Container
 	LastTermError string // e.g. "OOMKilled"
+
+	// VM is set on the compute container of a KubeVirt virt-launcher pod:
+	// the VirtualMachine whose spec this container's resources are derived
+	// from. Nil for every other container, including the pod's others.
+	VM *VMSpec
 }
 
 // Client wraps the Kubernetes clientset.
@@ -277,6 +288,7 @@ func podListHelp(ns string, err error) string {
 
 func (c *Client) fromPod(ctx context.Context, idx *workloadIndex, pod *corev1.Pod) []Container {
 	workload := idx.ownerOf(ctx, pod)
+	vm := idx.vmFor(ctx, pod)
 
 	var out []Container
 	for i := range pod.Spec.Containers {
@@ -289,6 +301,7 @@ func (c *Client) fromPod(ctx context.Context, idx *workloadIndex, pod *corev1.Po
 			Workload:     workload,
 			WorkloadKind: kindOf(workload),
 			Node:         pod.Spec.NodeName,
+			Finished:     pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed,
 			QoS:          string(pod.Status.QOSClass),
 			CPURequest:   milli(spec.Resources.Requests, corev1.ResourceCPU),
 			CPULimit:     milli(spec.Resources.Limits, corev1.ResourceCPU),
@@ -301,6 +314,9 @@ func (c *Client) fromPod(ctx context.Context, idx *workloadIndex, pod *corev1.Po
 		}
 		cc.Spec = specFor(spec, cc.MemLimit)
 		cc.LastTermError = lastTermination(pod, spec.Name)
+		if vm != nil && spec.Name == VMComputeContainer {
+			cc.VM = vm
+		}
 		out = append(out, cc)
 	}
 	return out
