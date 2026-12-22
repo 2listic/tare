@@ -171,11 +171,10 @@ func TestCPUWaitConfirmedRunBreaks(t *testing.T) {
 }
 
 // nodeCluster fakes a Prometheus with tare-agent and node-exporter: container
-// "app" on node 10.0.0.5, its stalled candidates, the stretches it waited at
-// least the idle floor, and the node's queue and busiest minute per stretch.
+// "app" on node 10.0.0.5 as agentCluster has it, and the node's queue and
+// busiest minute per stretch from the same first stretch.
 type nodeCluster struct {
 	agentCluster
-	waited       []int
 	queue, busy  []float64
 	minutes      []float64 // nil: every minute of every stretch
 	nodeInstance string
@@ -196,12 +195,6 @@ func (c nodeCluster) respond(expr string) (string, int) {
 			}
 		}
 		return nodeMatrix(c.nodeInstance, m), 200
-	case strings.HasPrefix(expr, "max by (namespace,pod,container) (sum by (namespace,pod,container)") && strings.Contains(expr, ">= 0.01)"):
-		vals := make([]float64, len(c.waited))
-		for i := range vals {
-			vals[i] = 0.05
-		}
-		return matrix("app", vals, c.waited), 200
 	}
 	return c.agentCluster.respond(expr)
 }
@@ -215,11 +208,9 @@ func nodeMatrix(instance string, values []float64) string {
 // node are vetoed; the same container's stretches on a contended node are
 // confirmed, and run.
 func TestObserveCPUWaitNodeContext(t *testing.T) {
-	steps := []int{0, 1, 2, 3, 4, 5, 6, 7}
 	c := nodeCluster{
-		agentCluster: agentCluster{agent: true, normal: 0.9, stretches: 8,
-			candidates: []float64{1.2, 1.2, 1.2, 1.2, 1.5, 1.5, 1.5, 1.5}, steps: steps},
-		waited:       steps,
+		agentCluster: agentCluster{agent: true, stretches: 8,
+			candidates: []float64{1.2, 1.2, 1.2, 1.2, 1.5, 1.5, 1.5, 1.5}},
 		queue:        []float64{0.1, 0.1, 0.1, 0.1, 1.2, 1.2, 1.2, 1.2},
 		busy:         []float64{0.3, 0.3, 0.3, 0.3, 0.99, 0.99, 0.99, 0.99},
 		nodeInstance: "10.0.0.5:9100",
@@ -229,6 +220,7 @@ func TestObserveCPUWaitNodeContext(t *testing.T) {
 	key := Key{Namespace: "ns", Pod: "p-0", Container: "app"}
 
 	p := NewProm(f.URL)
+	p.Now = c.now()
 	p.SetPlacement(map[Key]Placement{key: {NodeIP: "10.0.0.5"}})
 	obs, err := p.Observe([]string{"ns"}, 40*time.Minute)
 	if err != nil {
@@ -241,7 +233,9 @@ func TestObserveCPUWaitNodeContext(t *testing.T) {
 
 	// Without a placement the same container is judged as before: every
 	// candidate at the ceiling.
-	obs, err = NewProm(f.URL).Observe([]string{"ns"}, 40*time.Minute)
+	p = NewProm(f.URL)
+	p.Now = c.now()
+	obs, err = p.Observe([]string{"ns"}, 40*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,37 +246,37 @@ func TestObserveCPUWaitNodeContext(t *testing.T) {
 
 // node-exporter answered in only some minutes of the quiet-looking
 // stretches: they are not vetoed, and the relative test calls them stalled.
+// Four quiet stretches give the container its normal (0.125); the four at 2
+// are candidates on a node idle in every minute it answered.
 func TestObserveCPUWaitNodeScrapeGaps(t *testing.T) {
-	steps := []int{0, 1, 2, 3}
 	c := nodeCluster{
-		agentCluster: agentCluster{agent: true, normal: 0.9, stretches: 4,
-			candidates: []float64{2, 2, 2, 2}, steps: steps},
-		waited:       steps,
-		queue:        []float64{0.07, 0.07, 0.07, 0.07},
-		busy:         []float64{0.25, 0.25, 0.25, 0.25},
-		minutes:      []float64{5, 2, 2, 5},
+		agentCluster: agentCluster{agent: true, normal: 0.125, stretches: 8,
+			candidates: []float64{2, 2, 2, 2}, steps: []int{4, 5, 6, 7}},
+		queue:        []float64{0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07},
+		busy:         []float64{0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25},
+		minutes:      []float64{5, 5, 5, 5, 5, 2, 2, 5},
 		nodeInstance: "10.0.0.5:9100",
 	}
 	f := newFakeProm(c.respond)
 	defer f.Close()
 	key := Key{Namespace: "ns", Pod: "p-0", Container: "app"}
 	p := NewProm(f.URL)
+	p.Now = c.now()
 	p.SetPlacement(map[Key]Placement{key: {NodeIP: "10.0.0.5"}})
-	obs, err := p.Observe([]string{"ns"}, 20*time.Minute)
+	obs, err := p.Observe([]string{"ns"}, 40*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w := obs[key].CPUWait; math.Abs(w.Stalled-0.5) > 1e-9 {
-		t.Errorf("want the 2 stretches with gaps judged by the relative rule (stalled 0.5), got %+v", w)
+	if w := obs[key].CPUWait; math.Abs(w.Stalled-0.25) > 1e-9 {
+		t.Errorf("want the 2 stretches with gaps judged by the relative rule (2 of 8 stalled), got %+v", w)
 	}
 }
 
 // node-exporter missing: no node context, never an idle node.
 func TestObserveCPUWaitNodeExporterMissing(t *testing.T) {
 	c := nodeCluster{
-		agentCluster: agentCluster{agent: true, normal: 0.9, stretches: 4,
+		agentCluster: agentCluster{agent: true, stretches: 4,
 			candidates: []float64{1.2, 1.2, 1.2, 1.2}},
-		waited: []int{0, 1, 2, 3},
 	}
 	f := newFakeProm(func(expr string) (string, int) {
 		if expr == nodeQueueExpr || expr == nodeBusyExpr {
@@ -293,6 +287,7 @@ func TestObserveCPUWaitNodeExporterMissing(t *testing.T) {
 	defer f.Close()
 	key := Key{Namespace: "ns", Pod: "p-0", Container: "app"}
 	p := NewProm(f.URL)
+	p.Now = c.now()
 	p.SetPlacement(map[Key]Placement{key: {NodeIP: "10.0.0.5"}})
 	obs, err := p.Observe([]string{"ns"}, 20*time.Minute)
 	if err != nil {
@@ -307,9 +302,8 @@ func TestObserveCPUWaitNodeExporterMissing(t *testing.T) {
 // data: its node shares count only its own life, not the node's whole window.
 func TestObserveCPUWaitNodeSharesOwnLife(t *testing.T) {
 	c := nodeCluster{
-		agentCluster: agentCluster{agent: true, normal: 0.9, stretches: 4,
+		agentCluster: agentCluster{agent: true, normal: 0.125, stretches: 4,
 			candidates: []float64{1.2}, steps: []int{0}},
-		waited:       []int{0},
 		queue:        []float64{0.1, 0.1, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2},
 		busy:         []float64{0.5, 0.5, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99},
 		nodeInstance: "10.0.0.5:9100",
@@ -318,6 +312,7 @@ func TestObserveCPUWaitNodeSharesOwnLife(t *testing.T) {
 	defer f.Close()
 	key := Key{Namespace: "ns", Pod: "p-0", Container: "app"}
 	p := NewProm(f.URL)
+	p.Now = c.now()
 	p.SetPlacement(map[Key]Placement{key: {NodeIP: "10.0.0.5"}})
 	obs, err := p.Observe([]string{"ns"}, time.Hour)
 	if err != nil {

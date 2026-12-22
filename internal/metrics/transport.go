@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 )
 
 // Transport fetches a Prometheus API path. Two implementations exist because
@@ -32,7 +31,9 @@ type HTTPTransport struct {
 func NewHTTPTransport(baseURL string) *HTTPTransport {
 	return &HTTPTransport{
 		BaseURL: strings.TrimRight(baseURL, "/"),
-		Client:  &http.Client{Timeout: 60 * time.Second},
+		// No fixed timeout: the run's context (--timeout) bounds every
+		// request, and one month-long query can rightly take over a minute.
+		Client: &http.Client{},
 	}
 }
 

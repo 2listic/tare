@@ -38,12 +38,21 @@ const (
 	// SigCPUWait is tare-agent's CPU wait, the saturation signal for nodes
 	// without PSI. See cpuwait.go.
 	SigCPUWait Signal = "cpu-wait"
+	// What a restart was and when: see restarts.go. All optional; without
+	// them a restarting container's cause is unknown, never "not memory".
+	SigRestartAt  Signal = "restart-time"
+	SigTermReason Signal = "termination-reason"
+	SigExitCode   Signal = "exit-code"
+	SigKillExit   Signal = "kill-exit-code"
+	SigPodNode    Signal = "pod-node"
 )
 
 // SaturationSignals are the ones that reveal a container is being starved.
 // With none of them, a shrink recommendation cannot be made safely: there is
-// no way to tell a comfortable container from a throttled one.
-var SaturationSignals = []Signal{SigPSI, SigCPUWait, SigThrottle}
+// no way to tell a comfortable container from a throttled one. A VM's vCPU
+// delay is the same quantity as CPU wait, measured by the hypervisor, and is
+// only ever present on a VM's compute container.
+var SaturationSignals = []Signal{SigPSI, SigCPUWait, SigThrottle, SigVMVCPUDelay}
 
 // Key identifies one container of one pod.
 type Key struct {
@@ -100,6 +109,27 @@ type Observation struct {
 
 	OOMEvents float64
 	Restarts  float64
+
+	// The last restart, from kube-state-metrics (restarts.go), each valid
+	// only under its signal. LastRestart is when the restart count last
+	// rose, in unix seconds. LastTermReason is the reason of the most recent
+	// termination, LastTermAt when it was last reported, LastTermExitCode its
+	// exit code. Node is the pod's node, set only for containers that
+	// restarted, so a pod that no longer exists can still be named.
+	LastRestart      float64
+	LastTermReason   string
+	LastTermAt       float64
+	LastTermExitCode float64
+	Node             string
+
+	// The rest of the window, not only the last termination: a clean exit
+	// after four init OOMs must not read as clean. WorstTermReason is the
+	// most conservative reason reported at any time in the window (by
+	// ReasonRank, set with SigTermReason), and KillExitCode is 137 or 128 if
+	// a termination in the window exited with a SIGKILL or a failure to
+	// start, else 0 (valid under SigKillExit).
+	WorstTermReason string
+	KillExitCode    float64
 
 	// CPUWait is tare-agent's view of the container, valid when Has(SigCPUWait).
 	CPUWait CPUWait
