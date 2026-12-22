@@ -228,11 +228,13 @@ func aggregate(containers []discover.Container, obs map[metrics.Key]*metrics.Obs
 		k := metrics.Key{Namespace: c.Namespace, Pod: c.Pod, Container: c.Name}
 		live[k] = true
 		o := obs[k]
-		// A live replica holding a GPU that no device metric names (a finished
-		// pod is not live: it holds no device any more). Without
+		// A live replica holding a GPU that no device metric names. Without
 		// this count the measured replicas speak for it, and one idle replica
-		// proves the whole workload's GPUs idle.
-		if c.GPUs > 0 && !c.Finished && (o == nil || o.GPU == nil) {
+		// proves the whole workload's GPUs idle. It counts what f.Pods counts:
+		// a finished pod holds no device any more, and a pod still waiting for
+		// a node holds none yet, so neither blocks the GPU verdict. Counting
+		// them printed "3 of its 2 replicas" unmeasured.
+		if c.GPUs > 0 && c.Replica() && (o == nil || o.GPU == nil) {
 			f.gpuUnmeasured++
 		}
 		if o == nil {

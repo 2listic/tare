@@ -313,3 +313,58 @@ func TestFinishedPodIsNotAnUnmeasuredGPUReplica(t *testing.T) {
 		t.Errorf("want GPU_IDLE from the one running replica, measured idle: %v", got)
 	}
 }
+
+// The other twin: two running replicas, both measured idle, and three more
+// Pending with no node (a scale-up the cluster has no GPU for). A pod the
+// scheduler has not placed holds no device, so it is no unmeasured replica:
+// counting it printed "3 of its 2 replicas hold a GPU that no device metric
+// names" and withheld the verdict the two measured devices prove.
+func TestUnscheduledPodIsNotAnUnmeasuredGPUReplica(t *testing.T) {
+	now := float64(time.Now().Unix())
+	from := now - gpuWindow.Seconds()
+	var cons []discover.Container
+	obs := map[metrics.Key]*metrics.Observation{}
+	var nodes []discover.Node
+	for i, pod := range []string{"worker-0", "worker-1", "worker-2", "worker-3", "worker-4"} {
+		k := metrics.Key{Namespace: "gpu-lab", Pod: pod, Container: "worker"}
+		c := discover.Container{Namespace: k.Namespace, Pod: k.Pod, Name: k.Container,
+			Workload: "Deployment/worker", WorkloadKind: "Deployment",
+			CPURequest: 1000, MemRequest: 256 << 20, MemLimit: 256 << 20, GPUs: 1, GPUResource: "nvidia.com/gpu"}
+		if i >= 2 {
+			// Waiting for a node: no samples, no device.
+			c.Pending = true
+			cons = append(cons, c)
+			continue
+		}
+		c.Node = []string{"gpu-0", "gpu-1"}[i]
+		cons = append(cons, c)
+		o := &metrics.Observation{Key: k, CPUUsageP95: 0.001, CPUUsageMax: 0.001, CPUSteadyMax: 0.001,
+			MemWorkingSet: 64 << 20, MemP95: 64 << 20, MemEarly: 64 << 20, MemLate: 64 << 20,
+			Samples: int(gpuWindow.Seconds() / 15), FirstSeen: from, LastSeen: now,
+			GPU: fullSpan(metrics.GPUObservation{IdleDevices: []string{"GPU-0"}})}
+		for _, s := range []metrics.Signal{metrics.SigCPUUsage, metrics.SigCPUPeak, metrics.SigMemory, metrics.SigMemP95,
+			metrics.SigPSI, metrics.SigPSIAvg, metrics.SigMemTrend, metrics.SigOOM, metrics.SigRestarts} {
+			o.Mark(s)
+		}
+		obs[k] = o
+		nodes = append(nodes, discover.Node{Name: c.Node, Cores: 16, AllocCPU: 16000, AllocMem: 15 << 30,
+			Schedulable: true, Arch: "amd64", GPUs: 1, GPUResource: "nvidia.com/gpu"})
+	}
+	fs := analyze.RunWithCluster(cons, obs, analyze.Cluster{Nodes: discover.Inventory{Nodes: nodes}},
+		gpuWindow, analyze.DefaultThresholds())
+	if len(fs) != 1 {
+		t.Fatalf("got %d findings", len(fs))
+	}
+	f := fs[0]
+	if f.Pods != 2 {
+		t.Errorf("pods %d, want the 2 scheduled replicas", f.Pods)
+	}
+	for _, r := range f.Reasons {
+		if r.Code == analyze.GPUNotMeasured {
+			t.Errorf("a pod waiting for a node counted as an unmeasured GPU replica: %s", r.Text)
+		}
+	}
+	if !has(f, analyze.GPUIdle) {
+		t.Errorf("want GPU_IDLE from the two running replicas, both measured idle: %v", codes(f))
+	}
+}
