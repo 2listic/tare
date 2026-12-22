@@ -3,6 +3,8 @@ package metrics
 import (
 	"cmp"
 	"context"
+	"fmt"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -11,9 +13,13 @@ import (
 	"time"
 )
 
-// DefaultConcurrency is how many queries a batch keeps in flight at once. A
-// run's batches overlap (see Prefetch), so the run as a whole can have a few
-// times that many in flight while they do.
+// DefaultConcurrency is how many queries a run keeps in flight at once. The
+// bound is the run's, not a batch's: a run starts several batches that
+// overlap (see Prefetch), and with a pool each they had up to six times this
+// many in flight, past the 20 a Prometheus evaluates at once by default
+// (--query.max-concurrency), so the overflow queued there instead and
+// --prom-concurrency 1 still sent six at a time. Every request, batched or
+// not, takes one of the run's slots in get.
 //
 // A month-long window turns each of the report's few dozen queries into
 // seconds or minutes of Prometheus work, and one after another they added up
@@ -99,6 +105,53 @@ func (p *Prom) evalTime() string {
 	return strconv.FormatFloat(float64(p.now().UnixMilli())/1000, 'f', 3, 64)
 }
 
+// requestTimeout bounds one request, apart from the run's --timeout. A
+// request that is never answered - a port-forward that died, a proxy that
+// dropped the connection - otherwise holds its slot until the whole run gives
+// up, and with it a share of every other query's concurrency. Five minutes is
+// well past what a legitimate month-long query takes, and past Prometheus'
+// own default --query.timeout of two, so only a request nobody is answering
+// reaches it; it is still shorter than a run.
+const requestTimeout = 5 * time.Minute
+
+// get sends one request to Prometheus. It is the only place one is sent, so
+// the run-wide bound holds whoever asks: a batch's worker or a direct query.
+// The slot is held only while the request is out; nothing waits for another
+// answer while holding one (prefetched waits before a direct query gets
+// here), so slots cannot deadlock however batches overlap.
+func (p *Prom) get(ctx context.Context, path string, params url.Values) ([]byte, error) {
+	p.mu.Lock()
+	if p.slots == nil {
+		p.slots = make(chan struct{}, p.concurrency())
+	}
+	slots := p.slots
+	p.mu.Unlock()
+	select {
+	case slots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-slots }()
+	if began, ok := ctx.Value(beganKey{}).(*time.Time); ok && began.IsZero() {
+		*began = time.Now()
+	}
+
+	rctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	body, err := p.transport.Get(rctx, path, params)
+	if err != nil && ctx.Err() == nil && rctx.Err() != nil {
+		// Not the run's deadline, so not deadlineHint's advice to raise
+		// --timeout: the error deliberately does not wrap DeadlineExceeded.
+		return nil, fmt.Errorf("%v: no answer in %s; is Prometheus, or the port-forward to it, still up?", err, requestTimeout)
+	}
+	return body, err
+}
+
+// beganKey carries a prefetch task's start time to get, which sets it when
+// the task's first request takes a slot, so the progress line times the
+// query and not its wait for a slot.
+type beganKey struct{}
+
 // task is one request a worker sends: one per job.
 type task struct {
 	name string
@@ -106,9 +159,10 @@ type task struct {
 }
 
 // prefetch starts every job on at most p.concurrency() workers, in list order,
-// and returns release, which must be called when the caller is done with the
-// answers: it stops whatever has not started, cancels what is in flight, and
-// waits for the workers, so a released batch leaves no request behind.
+// sharing the run's slots with every other batch (see get), and returns
+// release, which must be called when the caller is done with the answers: it
+// stops whatever has not started, cancels what is in flight, and waits for
+// the workers, so a released batch leaves no request behind.
 func (p *Prom) prefetch(jobs ...job) (release func()) {
 	ctx, cancel := context.WithCancel(p.ctx())
 	var (
@@ -171,8 +225,11 @@ func (p *Prom) prefetch(jobs ...job) (release func()) {
 				// the same error the direct request would have. Every task
 				// runs, so every call is closed.
 				t := tasks[i]
-				began := time.Now()
-				t.run(ctx)
+				var began time.Time
+				t.run(context.WithValue(ctx, beganKey{}, &began))
+				if began.IsZero() {
+					began = time.Now()
+				}
 				if p.Progress != nil && ctx.Err() == nil {
 					p.progressMu.Lock()
 					p.progressDone++

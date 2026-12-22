@@ -35,8 +35,10 @@ type Prom struct {
 	placed     chan struct{}
 	placedOnce sync.Once
 
-	// Concurrency is how many queries each batch has in flight at once; 0
-	// means DefaultConcurrency. See parallel.go and Prefetch.
+	// Concurrency is how many queries the whole run has in flight at once,
+	// every batch and every direct query together; 0 means
+	// DefaultConcurrency. It is read on the first query, so set it before
+	// that. See parallel.go and Prefetch.
 	Concurrency int
 	// Now is the evaluation time of every instant query, pinned on the first
 	// query when left zero, so that queries sent minutes apart describe the
@@ -50,6 +52,7 @@ type Prom struct {
 
 	mu      sync.Mutex
 	pending map[fetchKey]*call
+	slots   chan struct{} // the run's Concurrency; see get
 
 	progressMu          sync.Mutex
 	progressDone, total int // Progress counts, run-wide
@@ -107,7 +110,7 @@ func (p *Prom) query(expr string) ([]sample, error) {
 // client's clock instead finds nothing when that clock runs ahead of the
 // server's by more than the 5m lookback, and every signal reads as absent.
 func (p *Prom) ServerTime(ctx context.Context) (time.Time, error) {
-	body, err := p.transport.Get(ctx, "/api/v1/query", url.Values{"query": {"time()"}})
+	body, err := p.get(ctx, "/api/v1/query", url.Values{"query": {"time()"}})
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -154,7 +157,7 @@ func measured(raw []sample) []sample {
 // instantRaw asks expr at time at and returns every value as sent, NaN and
 // ±Inf included; instantQuery filters them.
 func (p *Prom) instantRaw(ctx context.Context, expr, at string) ([]sample, error) {
-	body, err := p.transport.Get(ctx, "/api/v1/query", url.Values{"query": {expr}, "time": {at}})
+	body, err := p.get(ctx, "/api/v1/query", url.Values{"query": {expr}, "time": {at}})
 	if err != nil {
 		return nil, err
 	}

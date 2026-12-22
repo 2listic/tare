@@ -69,7 +69,7 @@ func (p *Prom) queryRange(ctx context.Context, expr string, start time.Time, ste
 		out.Values[i] = math.NaN()
 	}
 	end := start.Add(step * time.Duration(buckets-1))
-	body, err := p.transport.Get(ctx, "/api/v1/query_range", url.Values{
+	body, err := p.get(ctx, "/api/v1/query_range", url.Values{
 		"query": {expr},
 		"start": {strconv.FormatInt(start.Unix(), 10)},
 		"end":   {strconv.FormatInt(end.Unix(), 10)},

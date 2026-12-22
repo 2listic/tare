@@ -63,7 +63,7 @@ func defineFlags(fs *flag.FlagSet) *options {
 	fs.BoolVar(&o.explain, "explain", false, "after the tables, print the sentence behind every evidence code. The tables say what was measured; this says what it means and what it does not rule out.")
 	fs.BoolVar(&o.demo, "demo", false, "report on simulated workloads instead of a cluster, so the output can be seen without Kubernetes or Prometheus")
 	fs.DurationVar(&o.timeout, "timeout", 10*time.Minute, "give up after this long. A cluster-wide run on a large cluster is mostly waiting for the API server and Prometheus")
-	fs.IntVar(&o.promConcurrency, "prom-concurrency", metrics.DefaultConcurrency, "how many Prometheus queries each batch runs at once; the batches overlap, so a little more can be in flight. Every query is evaluated at the same instant, so the report is the same at any setting")
+	fs.IntVar(&o.promConcurrency, "prom-concurrency", metrics.DefaultConcurrency, "how many Prometheus queries the run has in flight at once, all of its batches together. Every query is evaluated at the same instant, so the report is the same at any setting")
 	fs.BoolVar(&o.redact, "redact", false, "replace namespace, workload, container and node names with stable hashes, so a report can be sent to someone who should not see them. The hash is stable, not secret: a guessed name can be confirmed")
 	fs.BoolVar(&o.showVersion, "version", false, "print the version and exit")
 	// -n is what people actually type, and kubectl has trained them to.
@@ -301,10 +301,11 @@ func gather(ctx context.Context, kc *discover.Client, o *options, namespaces []s
 			// would otherwise pin every instant query past the newest
 			// sample and read the whole cluster as unmeasured. If time()
 			// fails, the next query fails the same way and says so.
+			// Concurrency first: the first query sizes the run's slots.
+			prom.Concurrency, prom.Progress = o.promConcurrency, queryProgress
 			if at, err := prom.ServerTime(ctx); err == nil {
 				g.observedAt = at
 			}
-			prom.Concurrency, prom.Progress = o.promConcurrency, queryProgress
 			// Pinned before the first query (resolveWindow is one), so the
 			// stale check's clock and the data's are the same instant.
 			prom.Now = g.observedAt

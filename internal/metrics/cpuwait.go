@@ -754,7 +754,7 @@ func labelsID(labels map[string]string) string {
 }
 
 func (p *Prom) rangeQueryOnce(ctx context.Context, k fetchKey) ([]rangeSeries, error) {
-	body, err := p.transport.Get(ctx, "/api/v1/query_range", url.Values{
+	body, err := p.get(ctx, "/api/v1/query_range", url.Values{
 		"query": {k.expr},
 		"start": {strconv.FormatInt(k.start, 10)},
 		"end":   {strconv.FormatInt(k.end, 10)},

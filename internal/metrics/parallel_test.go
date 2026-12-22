@@ -183,6 +183,88 @@ func TestConcurrencyBoundsRequestsInFlight(t *testing.T) {
 	}
 }
 
+// The bound is the run's, not a batch's: every batch a run starts, all at
+// once and overlapping, and direct queries sent alongside them share it. With
+// a pool per batch, --prom-concurrency 1 still had six requests in flight.
+// The whole run is also checked to finish: slots must not deadlock however
+// the batches overlap.
+func TestConcurrencyBoundsTheWholeRun(t *testing.T) {
+	healthy := agentCluster{agent: true, normal: 0.1, stretches: 100, candidates: []float64{0.2, 0.5}}
+	for _, concurrency := range []int{1, 2} {
+		f := newFakeProm(healthy.respond)
+		tr := &probe{Transport: NewHTTPTransport(f.URL), delay: time.Millisecond}
+		p := New(tr)
+		p.Concurrency = concurrency
+		p.Now = time.Unix(1700003000, 0)
+		window := 7 * 24 * time.Hour
+		ns := []string{"ns"}
+
+		done := make(chan error, 1)
+		go func() {
+			releases := []func(){p.Prefetch(ns, window), p.PrefetchNodes(window), p.PrefetchVMs(ns, window)}
+			p.SetPlacement(map[Key]Placement{{Namespace: "ns", Pod: "p-0", Container: "app"}: {NodeIP: "10.0.0.1"}})
+			var wg sync.WaitGroup
+			for range 3 {
+				wg.Add(1)
+				go func() { defer wg.Done(); p.query("count(up)") }()
+			}
+			_, err := p.Observe(ns, window)
+			if err == nil {
+				_, err = p.ObserveNodes([]string{"10.0.0.1"}, window)
+			}
+			if err == nil {
+				_, err = p.ObserveVMs(ns, window)
+			}
+			wg.Wait()
+			for _, r := range releases {
+				r()
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatalf("concurrency %d: the run did not finish", concurrency)
+		}
+		f.Close()
+		if peak := tr.peak.Load(); peak != int32(concurrency) {
+			t.Errorf("concurrency %d: peak in flight %d", concurrency, peak)
+		}
+	}
+}
+
+// A request waiting for a slot gives up when the run's context ends, rather
+// than waiting for one that a hung request holds.
+func TestWaitingForASlotHonoursTheContext(t *testing.T) {
+	release := make(chan struct{})
+	f := newFakeProm(func(string) (string, int) { <-release; return emptyVector, 200 })
+	defer f.Close()
+	defer close(release)
+
+	p := NewProm(f.URL)
+	p.Concurrency = 1
+	go p.instantQuery(context.Background(), "hung")
+	for tr := time.Now(); ; time.Sleep(time.Millisecond) {
+		p.mu.Lock()
+		held := p.slots != nil && len(p.slots) == 1
+		p.mu.Unlock()
+		if held {
+			break
+		}
+		if time.Since(tr) > 5*time.Second {
+			t.Fatal("the first request never took the slot")
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := p.instantQuery(ctx, "waiting"); err != context.DeadlineExceeded {
+		t.Errorf("want the context's error while waiting for a slot, got %v", err)
+	}
+}
+
 // Every instant query of a run is evaluated at the same moment. Without time=
 // each one was evaluated at its own "now", and on a slow run those drifted by
 // minutes, so the signals of one container described different windows.
