@@ -55,6 +55,13 @@ type Pod struct {
 	// twenty-seven nothing.
 	NodeSelector map[string]string
 
+	// NodeAffinity is the pod's required node-affinity terms, whether or not
+	// they pin it. KubeVirt's own (obsolete-host-model and forbidden CPU
+	// features, DoesNotExist) do not pin a migratable VM, but they decide
+	// which nodes it can move to, as its selector labels do. Preferred terms
+	// do not stop the scheduler and are not kept.
+	NodeAffinity []corev1.NodeSelectorTerm
+
 	// Needs is the extended resources the pod requests (devices.kubevirt.io/kvm
 	// for a VM), sorted. A pod that requests one is pinned unless tare knows
 	// better - a live-migratable VM is not - and a pod the replay moves can only
@@ -118,6 +125,7 @@ func podFromVM(p *corev1.Pod, workload string, pdbs []PDB, vm *VMSpec) Pod {
 		CPULimit: cpuLim, MemLimit: memLim,
 		UnlimitedCPU: noCPULim, UnlimitedMem: noMemLim,
 		NodeSelector: p.Spec.NodeSelector,
+		NodeAffinity: requiredNodeAffinity(p),
 		Needs:        extendedRequests(p),
 	}
 	if o := p.Spec.Overhead; o != nil {
@@ -133,6 +141,16 @@ func podFromVM(p *corev1.Pod, workload string, pdbs []PDB, vm *VMSpec) Pod {
 	}
 	pod.Pinned = pod.PinReason != ""
 	return pod
+}
+
+// requiredNodeAffinity is the pod's required node-affinity terms, nil when it
+// has none.
+func requiredNodeAffinity(p *corev1.Pod) []corev1.NodeSelectorTerm {
+	a := p.Spec.Affinity
+	if a == nil || a.NodeAffinity == nil || a.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		return nil
+	}
+	return a.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
 }
 
 // effectiveRequests computes what the scheduler reserves for a pod.

@@ -490,6 +490,44 @@ func TestVMMovesOnlyWhereKubeVirtRuns(t *testing.T) {
 	}
 }
 
+// KubeVirt keeps a VM off a node it cannot run on with required node
+// affinity (node-labeller.kubevirt.io/obsolete-host-model DoesNotExist, a
+// forbidden cpu-feature DoesNotExist), not with selector labels. Those terms
+// do not pin a migratable VM, but the scheduler still refuses a node they
+// exclude, so the replay must not move the VM there.
+func TestVMMovesOnlyWhereItsNodeAffinityAllows(t *testing.T) {
+	kvm := func(n discover.Node, kv ...string) discover.Node {
+		n = labelled(n, append([]string{"kubevirt.io/schedulable", "true"}, kv...)...)
+		n.Extended = map[string]int64{"devices.kubevirt.io/kvm": 1000}
+		return n
+	}
+	// worker-1 is the biggest, so first-fit-decreasing tries it first.
+	w1 := kvm(node("worker-1", 4), "node-labeller.kubevirt.io/obsolete-host-model", "Opteron_G2")
+	w2, w3 := kvm(node("worker-2", 2)), kvm(node("worker-3", 2))
+	inv := discover.Inventory{Nodes: []discover.Node{w1, w2, w3}}
+
+	b := pod("virt-launcher-b", "worker-3", 100, 1*gib)
+	b.Workload, b.WorkloadKind = "VirtualMachine/b", "VirtualMachine"
+	b.NodeSelector = map[string]string{"kubevirt.io/schedulable": "true"}
+	b.Needs = []string{"devices.kubevirt.io/kvm"}
+	b.NodeAffinity = []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{
+		{Key: "node-labeller.kubevirt.io/obsolete-host-model", Operator: corev1.NodeSelectorOpDoesNotExist}}}}
+	// a fills worker-2 so that b's only room is worker-1, which it may not use.
+	a := pod("a", "worker-2", 1950, 7*gib+gib/2)
+	a.Pinned, a.PinReason = true, "has a nodeSelector"
+
+	r := Replay(inv, []discover.Pod{a, b}, nil)
+	if !r.Trustworthy {
+		t.Fatalf("self-check failed: %s", r.SelfCheck)
+	}
+	for _, n := range r.EmptyToday {
+		if n == "worker-3" {
+			t.Errorf("EmptyToday = %v: b may only leave worker-3 for a node without the obsolete-host-model label, "+
+				"and the one such node with room is worker-3 itself", r.EmptyToday)
+		}
+	}
+}
+
 // The same VM without KubeVirt's constraints is what the replay did before:
 // the server takes it, and worker-2 is reported empty without any resize.
 // Kept so the test above cannot pass by accident of the sizes.

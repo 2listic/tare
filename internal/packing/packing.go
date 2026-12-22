@@ -357,12 +357,15 @@ func pack(inv discover.Inventory, pods []discover.Pod, size Sizer) packResult {
 	// kubevirt.io/schedulable selector, its devices.kubevirt.io/kvm request),
 	// and placing it by room alone moved VMs onto nodes that run no
 	// virt-handler: an untainted control plane with free memory made a worker
-	// look empty today (KNOWN-FAILURES 72).
+	// look empty today (KNOWN-FAILURES 72). Required node affinity counts the
+	// same way: KubeVirt keeps a VM off an obsolete-host-model node or one
+	// with a CPU feature it forbids with DoesNotExist terms, not labels.
 	for _, p := range movable {
 		cpu, mem := requests(p)
 		placed := false
 		for _, b := range dest {
-			if b.freeCPU >= cpu && b.freeMem >= mem && b.node.Matches(p.NodeSelector) && b.node.Offers(p.Needs) {
+			if b.freeCPU >= cpu && b.freeMem >= mem && b.node.Matches(p.NodeSelector) &&
+				b.node.MatchesAffinity(p.NodeAffinity) && b.node.Offers(p.Needs) {
 				b.freeCPU -= cpu
 				b.freeMem -= mem
 				b.occupied = true
