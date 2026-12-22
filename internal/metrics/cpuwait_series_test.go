@@ -82,8 +82,7 @@ func TestCPUWaitFromSeriesMatchesPromQL(t *testing.T) {
 		t.Run(c.Name, func(t *testing.T) {
 			window := promDuration(c.Window)
 			eval := time.UnixMilli(c.EvalMs)
-			end := eval.Truncate(cpuWaitStep)
-			start := end.Add(-window)
+			start, end := cpuWaitRange(eval, window)
 			var series [3]map[Key][]point
 			for i, name := range []string{"wait", "run", "usage"} {
 				rs, err := decodeRange(c.Series[name])
@@ -346,8 +345,7 @@ func TestCPUWaitFromSeriesMatchesLivePrometheus(t *testing.T) {
 	for _, ms := range evals {
 		eval := time.UnixMilli(ms)
 		at := strconv.FormatFloat(float64(ms)/1000, 'f', 3, 64)
-		end := eval.Truncate(cpuWaitStep)
-		start := end.Add(-window)
+		start, end := cpuWaitRange(eval, window)
 		c := cpuWaitCase{Name: "eval " + at, EvalMs: ms, Window: durationString(window),
 			Series: map[string]json.RawMessage{}, PromQL: map[string]json.RawMessage{}}
 		p := New(tr)
@@ -577,5 +575,97 @@ func TestReduceCPUWaitThresholds(t *testing.T) {
 	}
 	if c := a.candidates[k("ceiling")]; len(c) != 1 || c[0].v != 1 {
 		t.Errorf("a slowdown of exactly 1 is not a candidate: %v", c)
+	}
+}
+
+// A window that is not a whole number of 5 minutes (--window 7m) is still
+// evaluated at the subquery's instants: the multiples of 5m since the epoch in
+// (now-window, now]. Before, the range queries started at end-window, off that
+// grid, and were evaluated between the instants the PromQL used.
+func TestCPUWaitRangeOnSubqueryGrid(t *testing.T) {
+	const step = int64(cpuWaitStep / time.Second)
+	for _, window := range []time.Duration{7 * time.Minute, time.Hour + 3*time.Minute, time.Hour} {
+		// 3m20s past a boundary, on one, and 4m59s past one: with the 7m
+		// window the last puts now-window past the first boundary after
+		// end-window, so the range has one point the subquery has not.
+		for _, now := range []time.Time{time.Unix(1700003000, 123456789), time.Unix(1700002800, 0), time.Unix(1700003099, 0)} {
+			t.Run(durationString(window)+" at "+now.Format("15:04:05.000"), func(t *testing.T) {
+				// What the subquery would be evaluated at.
+				ms := int64(cpuWaitStep / time.Millisecond)
+				lo := now.UnixMilli() - window.Milliseconds()
+				first := (lo/ms + 1) * ms / 1000
+				last := now.UnixMilli() / ms * ms / 1000
+				want := int((last-first)/step + 1)
+
+				wait, run, usage := cpuWaitExprs(selector([]string{"ns"}), "")
+				var mu sync.Mutex
+				asked := map[string][]fetchKey{}
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					q := r.URL.Query()
+					expr := q.Get("query")
+					w.Header().Set("Content-Type", "application/json")
+					if !strings.HasSuffix(r.URL.Path, "/query_range") {
+						switch {
+						case expr == agentPresentExpr:
+							w.Write([]byte(vector("", 3)))
+						case strings.Contains(expr, "tare_agent_"):
+							w.Write([]byte(emptyVector))
+						default:
+							w.Write([]byte(vector("app", 0.5)))
+						}
+						return
+					}
+					start, _ := strconv.ParseInt(q.Get("start"), 10, 64)
+					end, _ := strconv.ParseInt(q.Get("end"), 10, 64)
+					st, _ := strconv.ParseInt(q.Get("step"), 10, 64)
+					mu.Lock()
+					asked[expr] = append(asked[expr], fetchKey{expr: expr, start: start, end: end, step: time.Duration(st) * time.Second})
+					mu.Unlock()
+					v := map[string]float64{wait: 0.05, run: 0.2, usage: 0.5}[expr]
+					var rs []rangeSeries
+					if v != 0 {
+						// Where Prometheus evaluates a range query: start, then
+						// every step up to end.
+						s := rangeSeries{labels: map[string]string{"namespace": "ns", "pod": "p-0", "container": "app"}}
+						for ts := start; ts <= end && st > 0; ts += st {
+							s.points = append(s.points, point{ts, v})
+						}
+						rs = append(rs, s)
+					}
+					w.Write(encodeRange(rs))
+				}))
+				defer srv.Close()
+				p := NewProm(srv.URL)
+				p.Now = now
+				obs, err := p.Observe([]string{"ns"}, window)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, e := range []string{wait, run, usage} {
+					ks := asked[e]
+					if len(ks) != 1 {
+						t.Fatalf("asked %d times, want once: %s", len(ks), truncate(e))
+					}
+					k := ks[0]
+					if k.step != cpuWaitStep || k.start%step != 0 || k.end%step != 0 {
+						t.Errorf("start %d end %d step %v: off the 5m grid", k.start, k.end, k.step)
+					}
+					if k.end != last || k.start > first || k.start < first-step {
+						t.Errorf("range [%d, %d] for the subquery's [%d, %d]: want the same instants, plus at most one before", k.start, k.end, first, last)
+					}
+					if window%cpuWaitStep == 0 && k.start != now.Truncate(cpuWaitStep).Add(-window).Unix() {
+						t.Errorf("start %d: a whole number of 5 minutes starts at end-window", k.start)
+					}
+				}
+				c := obs[Key{Namespace: "ns", Pod: "p-0", Container: "app"}].CPUWait
+				if c.Stretches != want || c.first != first || c.last != last {
+					t.Errorf("stretches %d from %d to %d, want %d from %d to %d", c.Stretches, c.first, c.last, want, first, last)
+				}
+				// Every stretch is busy, so the coverage is R/U at every one.
+				if !c.Busy || c.Coverage != 0.2/0.5 {
+					t.Errorf("coverage %v (busy %v), want %v", c.Coverage, c.Busy, 0.2/0.5)
+				}
+			})
+		}
 	}
 }

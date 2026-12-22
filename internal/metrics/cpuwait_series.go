@@ -20,16 +20,16 @@ import (
 // mean that differs in the last bit is a different answer.
 //
 // The answers are the ones the PromQL would give, bit for bit: the same points
-// (a range query from end-window to end at 5m evaluates W, R and U at the same
-// instants as a [window:5m] subquery at the pinned time, plus one), the same
+// (the range query of cpuWaitRange evaluates W, R and U at the same instants
+// as a [window:5m] subquery at the pinned time, plus at most one), the same
 // float64 values (the API writes the shortest representation that parses
 // back to the same float), the same arithmetic in the same order, and PromQL's
 // own quantile. cpuwait_series_test.go checks them against answers recorded
 // from a real Prometheus. Two limits of that: a NaN W, R or U is dropped by
 // the decoding, where PromQL would count it (a counter's rate is never NaN),
 // and a Prometheus before 3.0 also counts a subquery's point at exactly
-// eval-window, which exists only when the pinned time is on a 5-minute
-// boundary to the millisecond.
+// eval-window, which exists only when eval-window is on a 5-minute boundary
+// to the millisecond.
 //
 // What each PromQL query was, in W, R and U, with busy = (U > slowdownMinUsage)
 // and slowdown = W / busy:
@@ -40,6 +40,31 @@ import (
 //	first, last        min_over_time / max_over_time (timestamp(W and U)[w:5m])
 //	stalled candidates (slowdown and (W >= slowdownIdleFloor)) or (slowdown >= slowdownCeiling), range query
 //	waited             W >= slowdownIdleFloor, range query
+
+// cpuWaitRange is the span of the CPU wait rule's range queries, the same for
+// every one of them and for their prefetch.
+//
+// A [window:5m] subquery evaluated at now is evaluated at the multiples of 5m
+// since the Unix epoch in (now-window, now]: Prometheus aligns a subquery's
+// steps to the absolute grid of its step, not to its range, and since 3.0 the
+// range is open on the left. A range query is evaluated at start, start+5m,
+// and so on up to end, so it lands on the same grid only when start is on it.
+// end is the last 5-minute boundary at or before now, and start the first at
+// or after end-window: for a window that is a whole number of 5 minutes that
+// is end-window itself, and for one that is not (7m, 1h3m) the range would
+// otherwise be evaluated between the subquery's instants and share none of
+// them. Either way the range holds every instant of the subquery, and at most
+// one before them, which reduceCPUWait leaves out of the subquery answers.
+func cpuWaitRange(now time.Time, window time.Duration) (start, end time.Time) {
+	// Truncate counts from the zero time, a whole number of days before the
+	// epoch, so its 5-minute boundaries are the epoch's.
+	end = now.Truncate(cpuWaitStep)
+	start = end.Add(-window)
+	if off := start.Sub(start.Truncate(cpuWaitStep)); off != 0 {
+		start = start.Add(cpuWaitStep - off)
+	}
+	return start, end
+}
 
 // cpuWaitMeanExpr is the one CPU wait query still reduced by Prometheus.
 func cpuWaitMeanExpr(sel, agentSel string, window time.Duration) string {

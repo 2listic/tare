@@ -80,8 +80,7 @@ func (p *Prom) Prefetch(namespaces []string, window time.Duration) (release func
 			return
 		}
 		agentSel := excludeInstances(bad)
-		end := p.now().Truncate(cpuWaitStep)
-		start := end.Add(-window)
+		start, end := cpuWaitRange(p.now(), window)
 		b.start(slowestFirst(cpuWaitJobs(sel, agentSel, window, start, end))...)
 		select {
 		case <-p.placedSignal():

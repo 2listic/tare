@@ -431,8 +431,7 @@ func (p *Prom) observeCPUWait(out map[Key]*Observation, sel string, window time.
 
 	// W, R and U once each, and the mean; everything else is reduced from
 	// them here (cpuwait_series.go).
-	end := p.now().Truncate(cpuWaitStep)
-	start := end.Add(-window)
+	start, end := cpuWaitRange(p.now(), window)
 	wait, run, usage := cpuWaitExprs(sel, agentSel)
 	defer p.prefetch(cpuWaitJobs(sel, agentSel, window, start, end)...)()
 	var series [3]map[Key][]point
