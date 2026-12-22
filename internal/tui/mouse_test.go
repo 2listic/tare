@@ -104,3 +104,54 @@ func TestTUIMalformedMouseIsIgnored(t *testing.T) {
 		}
 	}
 }
+
+// A report split across two reads is one report: the second half never types
+// into the search, the first never cancels it, and the click still lands.
+func TestTUISplitMouseReport(t *testing.T) {
+	for _, cut := range []int{1, 2, 3, 6, 9} {
+		m := demoModel(t)
+		vis := m.visible()
+		target := len(vis) - 1
+		name := m.rows[vis[target]].name
+		_ = frame(m, 120, 60)
+		x, y := at(t, m, 120, 60, name, name)
+		click := []byte(fmt.Sprintf("\x1b[<0;%d;%dM", x, y))
+
+		m.key([]byte("/"))
+		m.key([]byte("a"))
+		m.key([]byte("b"))
+		m.key(click[:cut])
+		m.key(click[cut:])
+		// cut 1 leaves a lone ESC, which is the Esc key: a terminal never
+		// splits there in practice, and holding every Esc would delay it.
+		if cut == 1 {
+			continue
+		}
+		if !m.scanning || m.search != "ab" {
+			t.Errorf("cut %d: scanning %v, search %q; want the search ab untouched", cut, m.scanning, m.search)
+		}
+	}
+
+	// Outside a search the split click lands where it was aimed.
+	m := demoModel(t)
+	vis := m.visible()
+	target := len(vis) - 1
+	name := m.rows[vis[target]].name
+	_ = frame(m, 120, 60)
+	x, y := at(t, m, 120, 60, name, name)
+	click := []byte(fmt.Sprintf("\x1b[<0;%d;%dM", x, y))
+	m.key(click[:5])
+	m.key(click[5:])
+	if m.cursor != target || !m.expanded[vis[target]] {
+		t.Errorf("a split click did not select and open %q: cursor %d", name, m.cursor)
+	}
+
+	// A fragment the next read does not continue is dropped, and that read
+	// is still a key.
+	m = demoModel(t)
+	m.key([]byte("\x1b[<0;1"))
+	m.key([]byte("/"))
+	if !m.scanning {
+		t.Error("a key after a dangling fragment was swallowed")
+	}
+}

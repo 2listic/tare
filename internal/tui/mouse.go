@@ -33,6 +33,88 @@ func isMouse(b []byte) bool {
 	return bytes.HasPrefix(b, []byte("\x1b[<"))
 }
 
+// A report split across two reads.
+//
+// A terminal writes a report in one go, but over SSH or under load a read can
+// end in the middle of one. Its first half alone parses as nothing, and its
+// second half, "2;34M", read as keys typed a digit into the search, or, split
+// right after ESC [, cancelled the search as a lone Esc. So an unfinished
+// report at the end of a read is kept, and the next read is joined to it.
+//
+// Only bytes that can still become a report are kept, ESC [ < and then
+// digits and semicolons, so a fragment never swallows the keys that follow:
+// a next read that does not continue it is taken on its own. A lone ESC that
+// ends a read is the Esc key, unless reports came before it in that read.
+
+// maxPartial bounds a kept fragment: a report is ESC [ < and three numbers.
+const maxPartial = 32
+
+// unfinished reports whether b is the start of an SGR report and no more.
+func unfinished(b []byte) bool {
+	if len(b) > maxPartial || !bytes.HasPrefix([]byte("\x1b[<"), b[:min(len(b), 3)]) {
+		return false
+	}
+	if len(b) <= 3 {
+		return len(b) >= 2 // ESC [ or ESC [ <: a lone ESC is a key
+	}
+	if bytes.Count(b, []byte(";")) > 2 {
+		return false
+	}
+	for _, c := range b[3:] {
+		if (c < '0' || c > '9') && c != ';' {
+			return false
+		}
+	}
+	return true
+}
+
+// mouseTail is where an unfinished report starts at the end of b, or len(b)
+// when b ends with nothing unfinished.
+func mouseTail(b []byte) int {
+	i := 0
+	for isMouse(b[i:]) {
+		end := bytes.IndexAny(b[i+3:], "Mm")
+		if end < 0 {
+			break
+		}
+		i += 3 + end + 1
+	}
+	rest := b[i:]
+	if unfinished(rest) || i > 0 && bytes.Equal(rest, []byte("\x1b")) {
+		return i
+	}
+	return len(b)
+}
+
+// joinPartial puts a kept fragment in front of b when b continues it, and
+// keeps the unfinished end of the result for the next read. What it returns
+// is what this read means on its own.
+func (m *tuiModel) joinPartial(b []byte) []byte {
+	if m.partial != nil {
+		if joined := append(m.partial, b...); continues(m.partial, joined) {
+			b = joined
+		}
+		m.partial = nil
+	}
+	if t := mouseTail(b); t < len(b) {
+		m.partial = bytes.Clone(b[t:])
+		b = b[:t]
+	}
+	return b
+}
+
+// continues reports whether joined, a kept fragment and the next read, is
+// one input: a report still unfinished (a third piece is coming), a whole
+// well-formed report, or anything after a fragment that had not reached the
+// < yet, which may as well have been an arrow key split the same way.
+func continues(partial, joined []byte) bool {
+	if mouseTail(joined) < len(joined) || !isMouse(partial) {
+		return true
+	}
+	end := bytes.IndexAny(joined[3:], "Mm")
+	return end >= 0 && unfinished(joined[:3+end])
+}
+
 // parseMouse reads every report in b: a terminal can deliver a press and its
 // release, or a burst of wheel events, in one read. A malformed report ends
 // the parse; whatever came before it still counts.

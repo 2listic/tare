@@ -279,3 +279,55 @@ func TestTUIExplanationSitsBelowThePlots(t *testing.T) {
 		}
 	}
 }
+
+// ← and → do not walk the codes while a search is typed: the search has no
+// cursor, and a code selected behind it opened an explanation on the next
+// Enters.
+func TestTUIArrowsLeaveCodesAloneWhileSearching(t *testing.T) {
+	m := demoModel(t)
+	ri := m.visible()[0]
+	m.key(keyEnter)
+	m.key([]byte("/"))
+	m.key(keyRight)
+	if code, _ := m.focusOn(ri, m.visible()); code >= 0 {
+		t.Fatalf("→ during a search selected code %d", code)
+	}
+	if !m.scanning {
+		t.Fatal("→ ended the search")
+	}
+	m.key(keyEnter) // ends the search
+	m.key(keyRight)
+	if code, _ := m.focusOn(ri, m.visible()); code != 0 {
+		t.Errorf("→ after the search did not select the first code: %d", code)
+	}
+}
+
+// A filter change clears the selected code: kept, its explanation came back
+// open when its row reached the cursor again.
+func TestTUIFilterChangeClearsTheSelectedCode(t *testing.T) {
+	m := demoModel(t)
+	ri := m.visible()[0]
+	m.key(keyEnter)
+	other := "w"
+	if m.rows[ri].finding.Verdict == analyze.Waste {
+		other = "s"
+	}
+	// A filter and back, a search typed and erased, the last row and back:
+	// each jump away returns the cursor to the same row.
+	for _, keys := range [][]string{{other, "a"}, {"/", "x", "\x7f", "\r"}, {"G", "g"}} {
+		m.key(keyRight)
+		m.key(keyEnter)
+		if _, open := m.focusOn(ri, m.visible()); !open {
+			t.Fatalf("%q: setup: no explanation open", keys)
+		}
+		for _, k := range keys {
+			m.key([]byte(k))
+		}
+		if m.visible()[m.cursor] != ri {
+			t.Fatalf("%q: cursor not back on the row", keys)
+		}
+		if code, open := m.focusOn(ri, m.visible()); code >= 0 || open {
+			t.Errorf("%q: code %d (open %v) survived the jump", keys, code, open)
+		}
+	}
+}

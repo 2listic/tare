@@ -48,6 +48,7 @@ type tuiModel struct {
 	expanded map[int]bool
 	focus    codeFocus // the selected code of the cursor row, if any
 	hits     []tuiHit  // what each screen line of the last frame shows, for clicks
+	partial  []byte    // the start of a mouse report whose rest is in the next read
 
 	help       bool // the help screen ('?') replaces the list
 	helpOffset int  // first help line on screen
@@ -486,6 +487,9 @@ func (m *tuiModel) plotLines(ri, width int) []string {
 // key applies one input event and reports whether to quit. It is separate from
 // the loop so the whole interaction can be driven from a test.
 func (m *tuiModel) key(b []byte) bool {
+	if b = m.joinPartial(b); len(b) == 0 {
+		return false
+	}
 	vis := m.visible()
 
 	if isMouse(b) && m.help {
@@ -511,10 +515,17 @@ func (m *tuiModel) key(b []byte) bool {
 		case 'B':
 			m.focus = noFocus
 			m.move(1, vis)
+		// ← and → walk the codes of an open row, never while a search is
+		// being typed: the search has no cursor to move, and a code
+		// selected behind it opened an explanation nobody asked for.
 		case 'C':
-			m.codeKey(1, vis)
+			if !m.scanning {
+				m.codeKey(1, vis)
+			}
 		case 'D':
-			m.codeKey(-1, vis)
+			if !m.scanning {
+				m.codeKey(-1, vis)
+			}
 		case '5':
 			m.focus = noFocus
 			m.move(-10, vis)
@@ -540,7 +551,7 @@ func (m *tuiModel) key(b []byte) bool {
 				m.search += string(b[:1])
 			}
 		}
-		m.cursor, m.offset = 0, 0
+		m.cursor, m.offset, m.focus = 0, 0, noFocus
 		return false
 	}
 
@@ -556,9 +567,10 @@ func (m *tuiModel) key(b []byte) bool {
 		m.focus = noFocus
 		m.move(-1, vis)
 	case 'g':
-		m.cursor, m.offset = 0, 0
+		m.cursor, m.offset, m.focus = 0, 0, noFocus
 	case 'G':
 		m.cursor = max(len(vis)-1, 0) // an empty view has no last row
+		m.focus = noFocus
 	case '\r', '\n', ' ':
 		if m.cursor < len(vis) {
 			if code, _ := m.focusOn(vis[m.cursor], vis); code >= 0 {
@@ -600,12 +612,14 @@ func (m *tuiModel) toggleRow(vis []int) {
 
 // setFilter resets the cursor: keeping an index across a filter change selects
 // a different workload than the one that was highlighted, which is how an
-// operator ends up reading the evidence for the wrong container.
+// operator ends up reading the evidence for the wrong container. It clears the
+// selected code too, as every other jump of the cursor does: kept, it came
+// back with its explanation open whenever its row reached the cursor again.
 func (m *tuiModel) setFilter(v string) {
 	if m.filter == v {
 		v = "" // pressing the active filter again clears it
 	}
-	m.filter, m.cursor, m.offset = v, 0, 0
+	m.filter, m.cursor, m.offset, m.focus = v, 0, 0, noFocus
 }
 
 func (m *tuiModel) move(d int, vis []int) {
