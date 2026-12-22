@@ -34,8 +34,6 @@ const (
 	SigVMMemResident Signal = "vm-mem-resident"
 	SigVMMemDomain   Signal = "vm-mem-domain"
 	SigVMMemOverhead Signal = "vm-mem-overhead"
-	SigVMNonEvict    Signal = "vm-non-evictable"
-	SigVMMigrations  Signal = "vm-migrations"
 
 	// Guest-reported.
 	SigVMGuestMem Signal = "vm-guest-mem-used"
@@ -62,7 +60,7 @@ func GuestReported(s Signal) bool {
 // VMSignals is every KubeVirt signal, host-side first.
 var VMSignals = []Signal{
 	SigVMVCPU, SigVMOverheadCPU, SigVMVCPUDelay, SigVMMemResident, SigVMMemDomain,
-	SigVMMemOverhead, SigVMNonEvict, SigVMMigrations,
+	SigVMMemOverhead,
 	SigVMGuestMem, SigVMBalloon, SigVMGuestSwap, SigVMGuestMajFault, SigVMGuestLoad,
 }
 
@@ -117,14 +115,6 @@ type VMObservation struct {
 	// GuestLoadP95 is the guest's own 5-minute load average, p95 over the
 	// window: run-queue demand as the guest sees it, needs qemu-guest-agent.
 	GuestLoadP95 float64
-
-	// NonEvictable is virt-handler's flag for a VMI whose eviction strategy
-	// asks for live migration while the VMI is not migratable.
-	NonEvictable bool
-	// LastMigrationStart and LastMigrationEnd are unix seconds, zero when the
-	// VMI did not migrate in the window.
-	LastMigrationStart float64
-	LastMigrationEnd   float64
 
 	// Samples is how many scrapes of the domain size were seen, which is the
 	// VMI's age in the window, whatever happened to its pods.
@@ -222,8 +212,6 @@ func vmQueries(namespaces []string, window time.Duration) []vmQuery {
 			assign: func(o *VMObservation, v float64) { o.Samples = int(v) }},
 		{signal: SigVMMemOverhead, expr: fmt.Sprintf(`max by (namespace,name) (max_over_time(kubevirt_vmi_launcher_memory_overhead_bytes{%s}[%s]))`, sel(), w),
 			assign: func(o *VMObservation, v float64) { o.MemOverhead = v }},
-		{signal: SigVMNonEvict, expr: fmt.Sprintf(`max by (namespace,name) (max_over_time(kubevirt_vmi_non_evictable{%s}[%s]))`, sel(), w),
-			assign: func(o *VMObservation, v float64) { o.NonEvictable = v > 0 }},
 		// Guest-reported. available - usable is what the guest itself counts
 		// as used, page cache excluded; domain - usable would also count
 		// whatever an inflated balloon took away from it.
@@ -248,12 +236,6 @@ func vmQueries(namespaces []string, window time.Duration) []vmQuery {
 			assign: func(o *VMObservation, v float64) { o.GuestMajFaultAvg = v }},
 		{signal: SigVMGuestLoad, expr: fmt.Sprintf(`quantile_over_time(0.95, (max by (namespace,name) (kubevirt_vmi_guest_load_5m{%s}))[%s:%s])`, sel(), w, step),
 			assign: func(o *VMObservation, v float64) { o.GuestLoadP95 = v }},
-		// Migration series name the VMI as `name` on some releases and `vmi`
-		// on others; grouping by both and reading either keeps the join.
-		{signal: SigVMMigrations, expr: fmt.Sprintf(`max by (namespace,name,vmi) (max_over_time(kubevirt_vmi_migration_start_time_seconds{%s}[%s]))`, sel(), w),
-			assign: func(o *VMObservation, v float64) { o.LastMigrationStart = v }},
-		{signal: SigVMMigrations, expr: fmt.Sprintf(`max by (namespace,name,vmi) (max_over_time(kubevirt_vmi_migration_end_time_seconds{%s}[%s]))`, sel(), w),
-			assign: func(o *VMObservation, v float64) { o.LastMigrationEnd = v }},
 	}
 	return q
 }
@@ -271,9 +253,6 @@ func (p *Prom) ObserveVMs(namespaces []string, window time.Duration) (map[VMKey]
 		}
 		for _, s := range samples {
 			name := s.labels["name"]
-			if name == "" {
-				name = s.labels["vmi"]
-			}
 			if name == "" || s.labels["namespace"] == "" {
 				continue
 			}

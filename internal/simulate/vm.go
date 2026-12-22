@@ -208,7 +208,7 @@ func (c *Cluster) ObserveVMs(namespaces []string, window time.Duration) (map[met
 		o.MemDomain = float64(v.Guest)
 		o.MemOverhead = float64(vmOverhead)
 		for _, s := range []metrics.Signal{metrics.SigVMVCPU, metrics.SigVMOverheadCPU, metrics.SigVMVCPUDelay,
-			metrics.SigVMMemResident, metrics.SigVMMemDomain, metrics.SigVMMemOverhead, metrics.SigVMNonEvict} {
+			metrics.SigVMMemResident, metrics.SigVMMemDomain, metrics.SigVMMemOverhead} {
 			o.Mark(s)
 		}
 		if !v.NoGuestStats {
@@ -227,11 +227,6 @@ func (c *Cluster) ObserveVMs(namespaces []string, window time.Duration) (map[met
 		if v.GuestLoad > 0 {
 			o.GuestLoadP95 = v.GuestLoad
 			o.Mark(metrics.SigVMGuestLoad)
-		}
-		if v.MigratedBefore > 0 {
-			o.LastMigrationStart = float64(e.now.Add(-v.MigratedBefore).Unix())
-			o.LastMigrationEnd = o.LastMigrationStart + 20
-			o.Mark(metrics.SigVMMigrations)
 		}
 		out[k] = o
 	}

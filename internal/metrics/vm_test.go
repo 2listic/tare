@@ -51,9 +51,6 @@ func TestVMQueriesAreScopedByNamespaceOnly(t *testing.T) {
 func TestObserveVMsJoinsByVMI(t *testing.T) {
 	f := newFakeProm(func(expr string) (string, int) {
 		switch {
-		case strings.Contains(expr, "migration"):
-			// Migration series name the VMI as vmi on some releases.
-			return vmVector(map[string]string{"namespace": "vms", "vmi": "db"}, 1700000000), 200
 		case strings.Contains(expr, "vcpu_delay"):
 			return vmVector(dbVMI, 0.07), 200
 		case strings.Contains(expr, "usable_bytes{") && strings.Contains(expr, "count_over_time"):
@@ -75,7 +72,7 @@ func TestObserveVMsJoinsByVMI(t *testing.T) {
 			t.Errorf("%s not marked", s)
 		}
 	}
-	if o.VCPUDelayAvg != 0.07 || o.LastMigrationStart != 1700000000 || o.GuestMemCoverage != 0.5 || !o.NonEvictable {
+	if o.VCPUDelayAvg != 0.07 || o.GuestMemCoverage != 0.5 {
 		t.Errorf("values misassigned: %+v", o)
 	}
 }

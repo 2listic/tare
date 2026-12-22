@@ -52,11 +52,10 @@ func applySignalGaps(f *Finding) {
 			f.Missing = append(f.Missing, w.sig)
 		}
 	}
-	// A VM's own signals are wanted only on a VM. Migrations are absent
-	// whenever the VM did not migrate, which is not a gap.
+	// A VM's own signals are wanted only on a VM.
 	if f.VM != nil {
 		for _, s := range metrics.VMSignals {
-			if s != metrics.SigVMMigrations && !f.hasSignal(s) {
+			if !f.hasSignal(s) {
 				f.Missing = append(f.Missing, s)
 			}
 		}
