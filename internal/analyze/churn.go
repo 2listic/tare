@@ -54,6 +54,12 @@ type restartPod struct {
 	exitCode    float64
 	exitKnown   bool
 	oomEvents   bool
+	// The rest of the window: the most conservative reason reported in it,
+	// and 137 or 128 if any termination in it exited that way (zero if
+	// none; killKnown false when that is not exported).
+	worstReason string
+	killExit    float64
+	killKnown   bool
 	// workload is the pod's namespace and workload; cohort is how many other
 	// workloads with a pod on the same node restarted last within
 	// NodeEventWindow of it, and nodeEvent whether that is enough (see
@@ -88,7 +94,10 @@ func foldRestart(f *Finding, o *metrics.Observation, pod, node string) {
 		f.churn.end = max(f.churn.end, o.LastRestart)
 	}
 	if o.Has(metrics.SigTermReason) {
-		rp.reason = o.LastTermReason
+		rp.reason, rp.worstReason = o.LastTermReason, o.WorstTermReason
+	}
+	if o.Has(metrics.SigKillExit) {
+		rp.killExit, rp.killKnown = o.KillExitCode, true
 	}
 	if o.Has(metrics.SigExitCode) {
 		rp.exitCode, rp.exitKnown = o.LastTermExitCode, true
@@ -96,18 +105,42 @@ func foldRestart(f *Finding, o *metrics.Observation, pod, node string) {
 	f.churn.pods = append(f.churn.pods, rp)
 }
 
+// cause classifies the pod's restarts by its last termination, and by every
+// other termination in the window: one clean exit after four init OOMs is not
+// clean. An earlier memory kill makes the cause memory; an earlier reason or
+// exit code that cannot rule memory out makes it unknown; an earlier Error
+// before a clean exit makes it an app error at best.
 func (rp restartPod) cause() string {
+	clean := rp.reason == "Completed" && rp.exitKnown && rp.exitCode == 0
 	switch {
-	case rp.reason == "OOMKilled" || rp.oomEvents:
+	case rp.reason == "OOMKilled" || rp.worstReason == "OOMKilled" || rp.oomEvents:
 		return causeOOM
-	case rp.reason == "Completed" && rp.exitKnown && rp.exitCode == 0:
+	case rp.history() != "":
+		return causeUnknown
+	case clean && rp.worstReason != "Error":
 		return causeClean
-	case rp.reason == "Error" && rp.exitKnown && rp.exitCode != 137 && rp.exitCode != 128:
+	case clean || rp.reason == "Error" && rp.exitKnown && rp.exitCode != 137 && rp.exitCode != 128:
 		return causeAppError
 	case rp.lostState() && rp.nodeEvent:
 		return causeNodeEvent
 	}
 	return causeUnknown
+}
+
+// history says why the window's earlier terminations rule out releasing the
+// pod, or "" when they do not: a reason that cannot rule memory out other
+// than the last one, a SIGKILL or a failure to start at any time in the
+// window, or no way to know whether there was one.
+func (rp restartPod) history() string {
+	switch {
+	case rp.worstReason != "" && rp.worstReason != rp.reason && metrics.ReasonRank(rp.worstReason) < metrics.ReasonRank("Error"):
+		return fmt.Sprintf("it also terminated with reason %s earlier in the window, which does not rule memory out (an OOMKill during init shows up as StartError)", rp.worstReason)
+	case !rp.killKnown:
+		return "whether an earlier termination in the window was a SIGKILL or a failure to start is not exported"
+	case rp.killExit > 0:
+		return fmt.Sprintf("a termination earlier in the window exited with code %.0f, a SIGKILL or a failure to start, which does not rule memory out", rp.killExit)
+	}
+	return ""
 }
 
 // lostState reports the kubelet's account of a container whose state was
@@ -175,24 +208,31 @@ func churnHolds(f *Finding, th Thresholds) bool {
 	if f.Restarts < th.RestartChurn {
 		return false
 	}
-	var churners []restartPod
-	for _, rp := range f.churn.pods {
-		if rp.restarts >= th.RestartChurn {
-			churners = append(churners, rp)
-		}
-	}
+	// Every pod that restarted decides, not only those that reached the
+	// threshold: one pod with three old clean restarts must not release a
+	// sibling that restarted twice in the last hour with exit 137. The
+	// threshold only says the workload churns at all.
+	churners := slices.Clone(f.churn.pods)
 	if len(churners) == 0 {
 		return true // a count with no detail: hold, as before
 	}
 	end := f.churn.end
-	// The pod that decides: one still churning if there is any, then the
-	// one with most restarts, then the most recent.
+	// The pod that decides: one still churning if there is any; among
+	// settled ones an app error, whose memory stays held, before a clean
+	// exit or a node event; then the one with most restarts, then the most
+	// recent.
 	slices.SortFunc(churners, func(a, b restartPod) int {
 		if sa, sb := a.settled(end, th), b.settled(end, th); sa != sb {
 			if sa {
 				return 1
 			}
 			return -1
+		}
+		if aa, ba := a.cause() == causeAppError, b.cause() == causeAppError; aa != ba {
+			if aa {
+				return -1
+			}
+			return 1
 		}
 		return cmp.Or(cmp.Compare(b.restarts, a.restarts), cmp.Compare(b.lastRestart, a.lastRestart), cmp.Compare(a.pod, b.pod))
 	})
@@ -287,6 +327,9 @@ func causeText(rp restartPod, th Thresholds) string {
 	case causeNodeEvent:
 		return "the node or its container runtime restarted: " + nodeEventText(rp, th)
 	}
+	if rp.reason == "Completed" {
+		return "it last exited on its own with exit code 0, and earlier in the window with reason Error, never a SIGKILL (137) or a failure to start (128)"
+	}
 	return fmt.Sprintf("it exited on its own with exit code %.0f, not a SIGKILL (137) or a failure to start (128)", rp.exitCode)
 }
 
@@ -311,6 +354,8 @@ func unknownWhy(rp restartPod) string {
 		return "exit code 137 without an OOM event is a SIGKILL: an OOM kill or a probe kill, tare cannot tell which"
 	case rp.exitCode == 128 || rp.reason == "StartError" || rp.reason == "ContainerCannotRun":
 		return "the container failed to start, which is how an OOMKill during init shows up"
+	case rp.history() != "":
+		return rp.history()
 	case rp.lostState():
 		return fmt.Sprintf("exit code 255 with reason %s is what the kubelet reports when a container's state was lost; the node or container runtime may have restarted, but tare could not confirm it from other workloads on that node", rp.reason)
 	}

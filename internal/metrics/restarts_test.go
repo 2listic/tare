@@ -37,6 +37,11 @@ func restartCluster(lastRestart float64, withCause bool) func(string) (string, i
 			return reasonVector(map[string]float64{
 				"Error": lastRestart, "OOMKilled": lastRestart - 86400, "Completed": 0,
 			}), 200
+		case strings.Contains(expr, "== 137"):
+			if !withCause {
+				return emptyVector, 200
+			}
+			return vector("app", 0), 200
 		case strings.Contains(expr, "kube_pod_container_status_last_terminated_exitcode"):
 			if !withCause {
 				return emptyVector, 200
@@ -110,11 +115,16 @@ func TestRestartQueriesAreWellFormed(t *testing.T) {
 	defer f.Close()
 	NewProm(f.URL).Observe([]string{"ns"}, 24*time.Hour)
 
-	var at, reasons, exit int
+	var at, reasons, exit, kill int
 	for _, e := range f.seen {
 		switch {
 		case strings.Contains(e, "changes(kube_pod_container_status_restarts_total"):
 			at++
+		case strings.Contains(e, "== 137"):
+			kill++
+			if !strings.Contains(e, "== 128") || !strings.Contains(e, "[1d:5m]") {
+				t.Errorf("kill history does not cover 137 and 128 over the window: %s", e)
+			}
 		case strings.Contains(e, "kube_pod_container_status_last_terminated_reason"):
 			reasons++
 			// Keyed by reason too: the reason is read from its label.
@@ -147,8 +157,8 @@ func TestRestartQueriesAreWellFormed(t *testing.T) {
 			t.Errorf("does not span the window: %s", e)
 		}
 	}
-	if at != 1 || reasons != 1 || exit != 1 {
-		t.Errorf("want one restart-time, one reason and one exit-code query; got %d, %d, %d", at, reasons, exit)
+	if at != 1 || reasons != 1 || exit != 1 || kill != 1 {
+		t.Errorf("want one restart-time, one reason, one exit-code and one kill-history query; got %d, %d, %d, %d", at, reasons, exit, kill)
 	}
 }
 
@@ -174,6 +184,8 @@ func reasonCluster(last map[string]float64, exit float64) func(string) (string, 
 		switch {
 		case strings.Contains(expr, "kube_pod_container_status_last_terminated_reason"):
 			return reasonVector(last), 200
+		case strings.Contains(expr, "== 137"):
+			return vector("app", 0), 200
 		case strings.Contains(expr, "kube_pod_container_status_last_terminated_exitcode"):
 			return vector("app", exit), 200
 		}
@@ -234,5 +246,34 @@ func TestTerminationReasonNeverOneIsEmpty(t *testing.T) {
 	o := obs[Key{Namespace: "ns", Pod: "p-0", Container: "app"}]
 	if o.LastTermReason != "" {
 		t.Errorf("termination reason = %q, want none", o.LastTermReason)
+	}
+}
+
+// The window's history is kept, not only the last termination: the most
+// conservative reason ever reported, and whether any exit was a SIGKILL or a
+// failure to start.
+func TestTerminationHistoryIsKept(t *testing.T) {
+	const last = 1699990000
+	base := reasonCluster(map[string]float64{"StartError": last - 86400, "OOMKilled": 0, "Completed": last}, 0)
+	f := newFakeProm(func(expr string) (string, int) {
+		if strings.Contains(expr, "== 137") {
+			return vector("app", 128), 200
+		}
+		return base(expr)
+	})
+	defer f.Close()
+	obs, err := NewProm(f.URL).Observe([]string{"ns"}, 7*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := obs[Key{Namespace: "ns", Pod: "p-0", Container: "app"}]
+	if o.LastTermReason != "Completed" {
+		t.Errorf("last reason = %q, want Completed", o.LastTermReason)
+	}
+	if o.WorstTermReason != "StartError" {
+		t.Errorf("worst reason = %q, want StartError: a reason never 1 (OOMKilled) is not history, an earlier one is", o.WorstTermReason)
+	}
+	if !o.Has(SigKillExit) || o.KillExitCode != 128 {
+		t.Errorf("kill exit = %v (have %v), want 128", o.KillExitCode, o.Has(SigKillExit))
 	}
 }

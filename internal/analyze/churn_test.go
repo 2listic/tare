@@ -41,13 +41,18 @@ func churnObs(ago time.Duration, reason string, exit float64) metrics.Observatio
 	o.LastRestart = churnEnd - ago.Seconds()
 	o.Mark(metrics.SigRestartAt)
 	if reason != "" {
-		o.LastTermReason = reason
+		o.LastTermReason, o.WorstTermReason = reason, reason
 		o.LastTermAt = o.LastRestart
 		o.Mark(metrics.SigTermReason)
 	}
 	if exit >= 0 {
 		o.LastTermExitCode = exit
 		o.Mark(metrics.SigExitCode)
+		// Every termination in the window was this one.
+		if exit == 137 || exit == 128 {
+			o.KillExitCode = exit
+		}
+		o.Mark(metrics.SigKillExit)
 	}
 	return o
 }
@@ -155,6 +160,38 @@ func TestUnsettledChurnIsStillHeld(t *testing.T) {
 			delete(o.Have, metrics.SigRestartAt)
 			return o
 		}(), false},
+		// Only the last termination used to be classified: four init OOMs
+		// (StartError, 128) and then one clean exit released as clean.
+		{"clean exit after init OOMs", func() metrics.Observation {
+			o := churnObs(96*time.Hour, "Completed", 0)
+			o.WorstTermReason, o.KillExitCode = "StartError", 128
+			return o
+		}(), true},
+		{"clean exit after a StartError", func() metrics.Observation {
+			o := churnObs(96*time.Hour, "Completed", 0)
+			o.WorstTermReason = "StartError"
+			return o
+		}(), true},
+		{"app error after a SIGKILL", func() metrics.Observation {
+			o := churnObs(96*time.Hour, "Error", 1)
+			o.KillExitCode = 137
+			return o
+		}(), true},
+		{"clean exit after a lost state", func() metrics.Observation {
+			o := churnObs(96*time.Hour, "Completed", 0)
+			o.WorstTermReason = "Unknown"
+			return o
+		}(), true},
+		{"earlier kills not exported", func() metrics.Observation {
+			o := churnObs(96*time.Hour, "Completed", 0)
+			delete(o.Have, metrics.SigKillExit)
+			return o
+		}(), true},
+		{"clean exit after an OOMKill", func() metrics.Observation {
+			o := churnObs(96*time.Hour, "Completed", 0)
+			o.WorstTermReason = "OOMKilled"
+			return o
+		}(), false},
 		{"clean exit but an OOM event", func() metrics.Observation {
 			o := churnObs(96*time.Hour, "Completed", 0)
 			o.OOMEvents = 1
@@ -194,6 +231,29 @@ func TestUnsettledChurnIsStillHeld(t *testing.T) {
 	}
 }
 
+// A clean exit after an Error earlier in the window is not clean: the earlier
+// exit may have been a runtime's own heap limit. CPU is sized, memory is not
+// reduced, and the reason says why.
+func TestCleanExitAfterAnErrorIsAnAppError(t *testing.T) {
+	c := churnContainer()
+	o := churnObs(96*time.Hour, "Completed", 0)
+	o.WorstTermReason = "Error"
+	f := runOne(t, c, o, analyze.Cluster{})
+	if f.Verdict == analyze.Unverified || f.Has(analyze.RestartChurn) {
+		t.Fatalf("verdict %s: settled churn should be released for CPU: %v", f.Verdict, analyze.ReasonTexts(f.Reasons))
+	}
+	if f.RestartCause != "app-error" {
+		t.Errorf("cause = %q, want app-error", f.RestartCause)
+	}
+	if f.RecMem < c.MemRequest {
+		t.Errorf("memory reduced to %d from %d after an earlier Error", f.RecMem, c.MemRequest)
+	}
+	r, _ := reasonWith(f, analyze.RestartChurnSettled)
+	if !strings.Contains(r.Text, "earlier in the window with reason Error") {
+		t.Errorf("settled reason does not name the earlier Error: %s", r.Text)
+	}
+}
+
 // The hold names what is known: pod, node, cause, exit code and how long ago.
 func TestChurnHoldNamesCauseExitCodeAndAge(t *testing.T) {
 	f := runOne(t, churnContainer(), churnObs(2*time.Hour, "Error", 1), analyze.Cluster{})
@@ -215,15 +275,47 @@ func TestChurnHoldNamesCauseExitCodeAndAge(t *testing.T) {
 }
 
 // One replica settled long ago, another one crash looping now: the workload
-// is held, and the hold names the one still restarting.
+// is held, and the hold names the one still restarting. That holds even when
+// the one still restarting is below the churn threshold on its own: the
+// threshold says the workload churns, not which pods may decide.
 func TestOneSettledReplicaDoesNotReleaseAnother(t *testing.T) {
+	for _, n := range []float64{3, 2, 1} {
+		t.Run(fmt.Sprintf("%.0f recent restarts", n), func(t *testing.T) {
+			f := churnReplicas(t, churnObs(96*time.Hour, "Completed", 0), 9, churnObs(30*time.Minute, "Error", 137), n)
+			if f.Verdict != analyze.Unverified || f.Has(analyze.RestartChurnSettled) {
+				t.Fatalf("verdict %s, reasons %v: one replica still restarting must hold the workload", f.Verdict, analyze.ReasonTexts(f.Reasons))
+			}
+			if f.RecMem < f.MemRequest {
+				t.Errorf("memory reduced under a live crash loop")
+			}
+			r, _ := reasonWith(f, analyze.RestartChurn)
+			if !strings.Contains(r.Text, "app-7c9d-zz9") || !strings.Contains(r.Text, "node-b") {
+				t.Errorf("hold must name the replica still restarting: %s", r.Text)
+			}
+		})
+	}
+}
+
+// Two settled replicas, one clean and one an app error: memory stays held,
+// whichever has more restarts.
+func TestSettledAppErrorReplicaHoldsMemory(t *testing.T) {
+	f := churnReplicas(t, churnObs(96*time.Hour, "Completed", 0), 9, churnObs(96*time.Hour, "Error", 1), 1)
+	if f.Verdict == analyze.Unverified {
+		t.Fatalf("verdict UNVERIFIED: both replicas settled: %v", analyze.ReasonTexts(f.Reasons))
+	}
+	if f.RecMem < f.MemRequest {
+		t.Errorf("memory reduced to %d from %d although a replica exited with an app error", f.RecMem, f.MemRequest)
+	}
+}
+
+// churnReplicas runs a workload of two replicas, a on node-a and b on node-b,
+// that restarted na and nb times.
+func churnReplicas(t *testing.T, oa metrics.Observation, na float64, ob metrics.Observation, nb float64) analyze.Finding {
+	t.Helper()
 	a := churnContainer()
 	b := churnContainer()
 	b.Pod, b.Node = "app-7c9d-zz9", "node-b"
-	oa := churnObs(96*time.Hour, "Completed", 0)
-	oa.Restarts = 9
-	ob := churnObs(30*time.Minute, "Error", 137)
-	ob.Restarts = 3
+	oa.Restarts, ob.Restarts = na, nb
 	obs := map[metrics.Key]*metrics.Observation{}
 	for _, p := range []struct {
 		c discover.Container
@@ -242,17 +334,7 @@ func TestOneSettledReplicaDoesNotReleaseAnother(t *testing.T) {
 	if len(fs) != 1 {
 		t.Fatalf("want 1 finding, got %d", len(fs))
 	}
-	f := fs[0]
-	if f.Verdict != analyze.Unverified || f.Has(analyze.RestartChurnSettled) {
-		t.Fatalf("verdict %s, reasons %v: one replica still crash looping must hold the workload", f.Verdict, analyze.ReasonTexts(f.Reasons))
-	}
-	if f.RecMem < f.MemRequest {
-		t.Errorf("memory reduced under a live crash loop")
-	}
-	r, _ := reasonWith(f, analyze.RestartChurn)
-	if !strings.Contains(r.Text, "app-7c9d-zz9") || !strings.Contains(r.Text, "node-b") {
-		t.Errorf("hold must name the replica still restarting: %s", r.Text)
-	}
+	return fs[0]
 }
 
 // A pod that no longer exists has no live node; kube-state-metrics' node is

@@ -43,6 +43,7 @@ const (
 	SigRestartAt  Signal = "restart-time"
 	SigTermReason Signal = "termination-reason"
 	SigExitCode   Signal = "exit-code"
+	SigKillExit   Signal = "kill-exit-code"
 	SigPodNode    Signal = "pod-node"
 )
 
@@ -120,6 +121,15 @@ type Observation struct {
 	LastTermAt       float64
 	LastTermExitCode float64
 	Node             string
+
+	// The rest of the window, not only the last termination: a clean exit
+	// after four init OOMs must not read as clean. WorstTermReason is the
+	// most conservative reason reported at any time in the window (by
+	// ReasonRank, set with SigTermReason), and KillExitCode is 137 or 128 if
+	// a termination in the window exited with a SIGKILL or a failure to
+	// start, else 0 (valid under SigKillExit).
+	WorstTermReason string
+	KillExitCode    float64
 
 	// CPUWait is tare-agent's view of the container, valid when Has(SigCPUWait).
 	CPUWait CPUWait

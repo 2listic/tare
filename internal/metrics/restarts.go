@@ -28,6 +28,7 @@ func restartQueries(sel string, window time.Duration) []observeQuery {
 	w := durationString(window)
 	const step = "5m"
 	restarts := fmt.Sprintf("kube_pod_container_status_restarts_total{%s}", sel)
+	exit := fmt.Sprintf("kube_pod_container_status_last_terminated_exitcode{%s}", sel)
 
 	queries := []observeQuery{{
 		// When the restart count last rose: the last step whose five-minute
@@ -39,9 +40,20 @@ func restartQueries(sel string, window time.Duration) []observeQuery {
 		signal: SigRestartAt,
 		assign: func(o *Observation, v float64) { o.LastRestart = v },
 	}, {
-		expr:   fmt.Sprintf(`last_over_time(kube_pod_container_status_last_terminated_exitcode{%s}[%s])`, sel, w),
+		expr:   fmt.Sprintf(`last_over_time(%s[%s])`, exit, w),
 		signal: SigExitCode,
 		assign: func(o *Observation, v float64) { o.LastTermExitCode = v },
+	}, {
+		// Whether any termination in the window, not only the last, exited
+		// with a SIGKILL (137) or a failure to start (128): the highest of
+		// the two seen, zero when neither was, and absent only when the
+		// exit code is not exported. Sampled every five minutes, like the
+		// reason, so a code replaced within five minutes can be missed; an
+		// init OOM loop backs off past that after a few restarts.
+		expr: fmt.Sprintf(`max_over_time(((%s == 137) or (%s == 128))[%s:%s]) or 0 * last_over_time(%s[%s])`,
+			exit, exit, w, step, exit, w),
+		signal: SigKillExit,
+		assign: func(o *Observation, v float64) { o.KillExitCode = v },
 	}}
 	for i := range queries {
 		queries[i].expr = fmt.Sprintf(`max by (namespace,pod,container) (%s)`, queries[i].expr)
@@ -62,11 +74,11 @@ func termReasonQuery(sel string, window time.Duration) string {
 		reason, w, reason, w)
 }
 
-// reasonRank orders termination reasons for a tie, most conservative first:
+// ReasonRank orders termination reasons, most conservative first:
 // a memory kill, then anything that cannot rule memory out (StartError,
 // ContainerCannotRun, whatever a runtime invents), then a lost container
 // state, then an exit of the container's own.
-func reasonRank(r string) int {
+func ReasonRank(r string) int {
 	switch r {
 	case "OOMKilled":
 		return 0
@@ -82,8 +94,10 @@ func reasonRank(r string) int {
 
 // termReasons sets LastTermReason and LastTermAt on every observed container
 // termReasonQuery answers for: the most recent reason, a tie going to the
-// most conservative one. A container whose reasons were never 1 in the
-// window is measured with no reason, which is unknown, never a cause.
+// most conservative one. It sets WorstTermReason to the most conservative
+// reason reported at any time in the window, so the history the query
+// already returns is not thrown away. A container whose reasons were never 1
+// in the window is measured with no reason, which is unknown, never a cause.
 func (p *Prom) termReasons(sel string, window time.Duration, out map[Key]*Observation) {
 	expr := termReasonQuery(sel, window)
 	samples, err := p.query(expr)
@@ -98,10 +112,16 @@ func (p *Prom) termReasons(sel string, window time.Duration, out map[Key]*Observ
 		}
 		o.Mark(SigTermReason)
 		r := s.labels["reason"]
-		if r == "" || s.value <= 0 || s.value < o.LastTermAt {
+		if r == "" || s.value <= 0 {
 			continue
 		}
-		if s.value > o.LastTermAt || o.LastTermReason == "" || reasonRank(r) < reasonRank(o.LastTermReason) {
+		if o.WorstTermReason == "" || ReasonRank(r) < ReasonRank(o.WorstTermReason) {
+			o.WorstTermReason = r
+		}
+		if s.value < o.LastTermAt {
+			continue
+		}
+		if s.value > o.LastTermAt || o.LastTermReason == "" || ReasonRank(r) < ReasonRank(o.LastTermReason) {
 			o.LastTermAt, o.LastTermReason = s.value, r
 		}
 	}
