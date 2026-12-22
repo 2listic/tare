@@ -160,7 +160,8 @@ func guestObs(mod func(o *metrics.VMObservation)) map[metrics.VMKey]*metrics.VMO
 		GuestMemUsedMax: 1 * gib, GuestMemCoverage: 1, Samples: 20000,
 	}
 	for _, s := range []metrics.Signal{metrics.SigVMVCPU, metrics.SigVMOverheadCPU, metrics.SigVMVCPUDelay,
-		metrics.SigVMMemResident, metrics.SigVMMemDomain, metrics.SigVMMemOverhead, metrics.SigVMGuestMem, metrics.SigVMGuestPressure} {
+		metrics.SigVMMemResident, metrics.SigVMMemDomain, metrics.SigVMMemOverhead, metrics.SigVMGuestMem,
+		metrics.SigVMGuestSwap, metrics.SigVMGuestMajFault} {
 		o.Mark(s)
 	}
 	if mod != nil {
@@ -259,7 +260,15 @@ func TestGuestMemoryNeedsTheWholeStory(t *testing.T) {
 		down bool
 	}{
 		{"reported, calm", nil, analyze.VMGuestMemOversized, true},
-		{"no pressure signal", func(o *metrics.VMObservation) { delete(o.Have, metrics.SigVMGuestPressure) }, analyze.VMGuestMemUnreported, false},
+		// Each half of the pressure evidence is needed for a shrink: an
+		// absent swap series is not a guest that did not swap.
+		{"no swap signal", func(o *metrics.VMObservation) { delete(o.Have, metrics.SigVMGuestSwap) }, analyze.VMGuestMemUnreported, false},
+		{"no major fault signal", func(o *metrics.VMObservation) { delete(o.Have, metrics.SigVMGuestMajFault) }, analyze.VMGuestMemUnreported, false},
+		// Either half alone is enough to show pressure.
+		{"faults without swap", func(o *metrics.VMObservation) {
+			delete(o.Have, metrics.SigVMGuestSwap)
+			o.GuestMajFaultMax = 1000
+		}, analyze.VMGuestMemPressure, false},
 		{"partial window", func(o *metrics.VMObservation) { o.GuestMemCoverage = 0.3 }, analyze.VMGuestMemUnreported, false},
 		{"a swap burst", func(o *metrics.VMObservation) { o.GuestSwapMax = 1 << 20 }, analyze.VMGuestMemPressure, false},
 		{"hugepages", nil, analyze.VMHugepages, false},

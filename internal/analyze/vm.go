@@ -178,7 +178,7 @@ func adviseVCPUs(f *Finding, th Thresholds) {
 			"never changes the vCPU count); the pod's CPU request would not, because it reserves host CPU for the vCPUs "+
 			"the guest already has, and any change tare makes to it sizes that reservation, not the guest's CPU "+
 			"(guest-reported; a Linux load average also counts tasks waiting on I/O)", o.GuestLoadP95, n)
-		if o.Has(metrics.SigVMGuestPressure) && (o.GuestSwapMax > th.VMGuestSwapRate || o.GuestMajFaultMax > th.VMGuestMajFaults) {
+		if guestPressured(o, th, false) {
 			text += ". The guest is also swapping, and a task waiting for a swap-in counts in the load: part of this " +
 				"load is waiting for memory, not for a CPU. Give it the memory first, then look at the vCPUs again"
 		}
@@ -232,12 +232,19 @@ func decideGuestMemory(f *Finding, th Thresholds) {
 				"small, and the %s guest memory is not changed", guestSize(guest))))
 		return
 	}
-	if o.Has(metrics.SigVMGuestPressure) && (o.GuestSwapMax > th.VMGuestSwapRate || o.GuestMajFaultMax > th.VMGuestMajFaults) {
-		sustained := o.GuestSwapAvg > th.VMGuestSwapRate || o.GuestMajFaultAvg > th.VMGuestMajFaults
-		text := fmt.Sprintf("the guest swapped up to %s/s and took up to %.0f major faults/s (thresholds %s/s, %.0f/s) "+
-			"with %s used of %s: it is short of memory, so guest memory is not reduced",
-			HumanBytes(int64(o.GuestSwapMax)), o.GuestMajFaultMax, HumanBytes(int64(th.VMGuestSwapRate)), th.VMGuestMajFaults,
-			HumanBytes(int64(used)), guestSize(guest))
+	if guestPressured(o, th, false) {
+		sustained := guestPressured(o, th, true)
+		var seen []string
+		if o.Has(metrics.SigVMGuestSwap) {
+			seen = append(seen, fmt.Sprintf("swapped up to %s/s (threshold %s/s)",
+				HumanBytes(int64(o.GuestSwapMax)), HumanBytes(int64(th.VMGuestSwapRate))))
+		}
+		if o.Has(metrics.SigVMGuestMajFault) {
+			seen = append(seen, fmt.Sprintf("took up to %.0f major faults/s (threshold %.0f/s)",
+				o.GuestMajFaultMax, th.VMGuestMajFaults))
+		}
+		text := fmt.Sprintf("the guest %s with %s used of %s: it is short of memory, so guest memory is not reduced",
+			strings.Join(seen, " and "), HumanBytes(int64(used)), guestSize(guest))
 		if sustained {
 			f.RecGuestMem = roundGuest(int64(float64(guest) * (1 + th.MemLimitHeadroom)))
 			text += fmt.Sprintf(". It did so on average across the window, not in a burst: %s is suggested", guestSize(f.RecGuestMem))
@@ -251,10 +258,10 @@ func decideGuestMemory(f *Finding, th Thresholds) {
 		return
 	}
 	switch {
-	case !o.Has(metrics.SigVMGuestPressure):
+	case !o.Has(metrics.SigVMGuestSwap) || !o.Has(metrics.SigVMGuestMajFault):
 		f.Reasons = append(f.Reasons, measured(VMGuestMemUnreported, used, float64(guest), Bytes, fmt.Sprintf(
-			"the guest reports %s used of %s but not its swap or major faults, so a reduction cannot be shown not to "+
-				"push it into swap: guest memory is not changed", HumanBytes(int64(used)), guestSize(guest))))
+			"the guest reports %s used of %s but not its %s, so a reduction cannot be shown not to "+
+				"push it into swap: guest memory is not changed", HumanBytes(int64(used)), guestSize(guest), guestPressureGap(o))))
 		return
 	case o.GuestMemCoverage < th.VMGuestMinCoverage:
 		f.Reasons = append(f.Reasons, measured(VMGuestMemUnreported, o.GuestMemCoverage, th.VMGuestMinCoverage, Ratio, fmt.Sprintf(
@@ -469,4 +476,30 @@ func joinAnd(parts []string) string {
 		return parts[0]
 	}
 	return parts[0] + " and " + parts[1]
+}
+
+// guestPressured reports swap or major faults above their thresholds, at the
+// worst bucket or, sustained, on the window mean. Each reading counts only if
+// the guest reported it: an absent series is not a zero, but either one alone
+// is enough to show pressure.
+func guestPressured(o *metrics.VMObservation, th Thresholds, sustained bool) bool {
+	swap, faults := o.GuestSwapMax, o.GuestMajFaultMax
+	if sustained {
+		swap, faults = o.GuestSwapAvg, o.GuestMajFaultAvg
+	}
+	return (o.Has(metrics.SigVMGuestSwap) && swap > th.VMGuestSwapRate) ||
+		(o.Has(metrics.SigVMGuestMajFault) && faults > th.VMGuestMajFaults)
+}
+
+// guestPressureGap names the guest pressure readings that are missing.
+func guestPressureGap(o *metrics.VMObservation) string {
+	swap, faults := o.Has(metrics.SigVMGuestSwap), o.Has(metrics.SigVMGuestMajFault)
+	switch {
+	case !swap && !faults:
+		return "swap or major faults"
+	case !swap:
+		return "swap traffic"
+	default:
+		return "major faults"
+	}
 }

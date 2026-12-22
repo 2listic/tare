@@ -38,9 +38,13 @@ const (
 	SigVMMigrations  Signal = "vm-migrations"
 
 	// Guest-reported.
-	SigVMGuestMem      Signal = "vm-guest-mem-used"
-	SigVMBalloon       Signal = "vm-balloon"
-	SigVMGuestPressure Signal = "vm-guest-mem-pressure"
+	SigVMGuestMem Signal = "vm-guest-mem-used"
+	SigVMBalloon  Signal = "vm-balloon"
+	// Swap and major faults are separate signals: a guest can export one
+	// without the other, and an absent swap series is not a guest that did
+	// not swap.
+	SigVMGuestSwap     Signal = "vm-guest-swap"
+	SigVMGuestMajFault Signal = "vm-guest-majfault"
 	SigVMGuestLoad     Signal = "vm-guest-load"
 )
 
@@ -49,7 +53,7 @@ const (
 // but must never be the only thing standing between a VM and a smaller size.
 func GuestReported(s Signal) bool {
 	switch s {
-	case SigVMGuestMem, SigVMBalloon, SigVMGuestPressure, SigVMGuestLoad:
+	case SigVMGuestMem, SigVMBalloon, SigVMGuestSwap, SigVMGuestMajFault, SigVMGuestLoad:
 		return true
 	}
 	return false
@@ -59,7 +63,7 @@ func GuestReported(s Signal) bool {
 var VMSignals = []Signal{
 	SigVMVCPU, SigVMOverheadCPU, SigVMVCPUDelay, SigVMMemResident, SigVMMemDomain,
 	SigVMMemOverhead, SigVMNonEvict, SigVMMigrations,
-	SigVMGuestMem, SigVMBalloon, SigVMGuestPressure, SigVMGuestLoad,
+	SigVMGuestMem, SigVMBalloon, SigVMGuestSwap, SigVMGuestMajFault, SigVMGuestLoad,
 }
 
 // VMKey identifies one VirtualMachineInstance.
@@ -232,15 +236,15 @@ func vmQueries(namespaces []string, window time.Duration) []vmQuery {
 			refines: true},
 		{signal: SigVMBalloon, expr: fmt.Sprintf(`min by (namespace,name) (min_over_time(kubevirt_vmi_memory_actual_balloon_bytes{%s}[%s]))`, sel(), w),
 			assign: func(o *VMObservation, v float64) { o.BalloonMin = v }},
-		{signal: SigVMGuestPressure, expr: fmt.Sprintf(`max_over_time((%s (rate(kubevirt_vmi_memory_swap_in_traffic_bytes{%s}[%s]) + rate(kubevirt_vmi_memory_swap_out_traffic_bytes{%s}[%s])))[%s:%s])`,
+		{signal: SigVMGuestSwap, expr: fmt.Sprintf(`max_over_time((%s (rate(kubevirt_vmi_memory_swap_in_traffic_bytes{%s}[%s]) + rate(kubevirt_vmi_memory_swap_out_traffic_bytes{%s}[%s])))[%s:%s])`,
 			by, sel(), step, sel(), step, w, step),
 			assign: func(o *VMObservation, v float64) { o.GuestSwapMax = v }},
-		{signal: SigVMGuestPressure, expr: fmt.Sprintf(`avg_over_time((%s (rate(kubevirt_vmi_memory_swap_in_traffic_bytes{%s}[%s]) + rate(kubevirt_vmi_memory_swap_out_traffic_bytes{%s}[%s])))[%s:%s])`,
+		{signal: SigVMGuestSwap, expr: fmt.Sprintf(`avg_over_time((%s (rate(kubevirt_vmi_memory_swap_in_traffic_bytes{%s}[%s]) + rate(kubevirt_vmi_memory_swap_out_traffic_bytes{%s}[%s])))[%s:%s])`,
 			by, sel(), step, sel(), step, w, step),
 			assign: func(o *VMObservation, v float64) { o.GuestSwapAvg = v }},
-		{signal: SigVMGuestPressure, expr: fmt.Sprintf(`max_over_time((%s (rate(kubevirt_vmi_memory_pgmajfault_total{%s}[%s])))[%s:%s])`, by, sel(), step, w, step),
+		{signal: SigVMGuestMajFault, expr: fmt.Sprintf(`max_over_time((%s (rate(kubevirt_vmi_memory_pgmajfault_total{%s}[%s])))[%s:%s])`, by, sel(), step, w, step),
 			assign: func(o *VMObservation, v float64) { o.GuestMajFaultMax = v }},
-		{signal: SigVMGuestPressure, expr: fmt.Sprintf(`avg_over_time((%s (rate(kubevirt_vmi_memory_pgmajfault_total{%s}[%s])))[%s:%s])`, by, sel(), step, w, step),
+		{signal: SigVMGuestMajFault, expr: fmt.Sprintf(`avg_over_time((%s (rate(kubevirt_vmi_memory_pgmajfault_total{%s}[%s])))[%s:%s])`, by, sel(), step, w, step),
 			assign: func(o *VMObservation, v float64) { o.GuestMajFaultAvg = v }},
 		{signal: SigVMGuestLoad, expr: fmt.Sprintf(`quantile_over_time(0.95, (max by (namespace,name) (kubevirt_vmi_guest_load_5m{%s}))[%s:%s])`, sel(), w, step),
 			assign: func(o *VMObservation, v float64) { o.GuestLoadP95 = v }},

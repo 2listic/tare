@@ -221,7 +221,8 @@ func (c *Cluster) ObserveVMs(namespaces []string, window time.Duration) (map[met
 			}
 			o.Mark(metrics.SigVMGuestMem)
 			o.Mark(metrics.SigVMBalloon)
-			o.Mark(metrics.SigVMGuestPressure)
+			o.Mark(metrics.SigVMGuestSwap)
+			o.Mark(metrics.SigVMGuestMajFault)
 		}
 		if v.GuestLoad > 0 {
 			o.GuestLoadP95 = v.GuestLoad

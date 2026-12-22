@@ -114,6 +114,41 @@ func TestAbsentGuestMetricsAreGapsNotZeros(t *testing.T) {
 	}
 }
 
+// Swap and major faults are separate guest readings. A guest that exports
+// major faults but no swap series has not said it is not swapping: when the
+// four queries shared one signal, the fault answer marked it and the absent
+// swap read as zero, which let guest memory shrink without the evidence.
+func TestGuestSwapAndMajorFaultsAreSeparateSignals(t *testing.T) {
+	f := newFakeProm(func(expr string) (string, int) {
+		if strings.Contains(expr, "swap_") {
+			return emptyVector, 200
+		}
+		return vmVector(dbVMI, 1), 200
+	})
+	defer f.Close()
+	obs, err := NewProm(f.URL).ObserveVMs(nil, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := obs[VMKey{Namespace: "vms", Name: "db"}]
+	if o == nil {
+		t.Fatal("no observation")
+	}
+	if o.Has(SigVMGuestSwap) {
+		t.Error("swap marked though no swap series answered")
+	}
+	if !o.Has(SigVMGuestMajFault) {
+		t.Error("major faults answered but are not marked")
+	}
+	for _, q := range vmQueries(nil, 24*time.Hour) {
+		switch {
+		case strings.Contains(q.expr, "swap_") && q.signal != SigVMGuestSwap,
+			strings.Contains(q.expr, "pgmajfault") && q.signal != SigVMGuestMajFault:
+			t.Errorf("%s reads %s", q.signal, q.expr)
+		}
+	}
+}
+
 // A failed query is recorded and the others still run: none of these is
 // required, and one broken expression must not cost the rest.
 func TestVMQueryFailureIsNotFatal(t *testing.T) {
