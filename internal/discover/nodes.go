@@ -84,6 +84,25 @@ type Node struct {
 	// rest understates their capacity.
 	Labels map[string]string
 	Taints []corev1.Taint
+
+	// Extended is the node's allocatable extended resources with a count above
+	// zero (devices.kubevirt.io/kvm, a GPU), by name. A pod that requests one
+	// can only be scheduled where it is offered: a pod the replay moves must be
+	// placed on such a node, as the scheduler would place it.
+	Extended map[string]int64
+}
+
+// Offers reports whether the node allocates every extended resource named.
+// Only presence is checked, not the count: the device plugins a movable pod
+// may still request (KubeVirt's kvm, tun, vhost-net) advertise hundreds or
+// thousands each, and a resource that is counted (a GPU) pins its pod anyway.
+func (n Node) Offers(names []string) bool {
+	for _, name := range names {
+		if n.Extended[name] <= 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // Matches reports whether the node satisfies a nodeSelector, which selects a
@@ -93,6 +112,63 @@ type Node struct {
 // A node whose labels were not read matches nothing but the empty selector, so
 // a caller that must not overstate capacity cannot rely on this alone: a pod
 // demonstrably running on a node runs there whatever the inventory says.
+// MatchesAffinity reports whether the node satisfies required node-affinity
+// terms as the scheduler reads them: any one term, with every requirement in
+// it. No terms is no constraint; a term with no requirements matches nothing.
+// The only field a term can match is metadata.name.
+func (n Node) MatchesAffinity(terms []corev1.NodeSelectorTerm) bool {
+	if len(terms) == 0 {
+		return true
+	}
+	fields := map[string]string{"metadata.name": n.Name}
+	for _, t := range terms {
+		if len(t.MatchExpressions)+len(t.MatchFields) == 0 {
+			continue
+		}
+		ok := true
+		for _, r := range t.MatchExpressions {
+			ok = ok && requirementHolds(r, n.Labels)
+		}
+		for _, r := range t.MatchFields {
+			ok = ok && requirementHolds(r, fields)
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+// requirementHolds evaluates one node-selector requirement against labels. Gt
+// and Lt compare integers, and fail on a label that is not one.
+func requirementHolds(r corev1.NodeSelectorRequirement, labels map[string]string) bool {
+	v, has := labels[r.Key]
+	switch r.Operator {
+	case corev1.NodeSelectorOpIn:
+		return has && slices.Contains(r.Values, v)
+	case corev1.NodeSelectorOpNotIn:
+		return !has || !slices.Contains(r.Values, v)
+	case corev1.NodeSelectorOpExists:
+		return has
+	case corev1.NodeSelectorOpDoesNotExist:
+		return !has
+	case corev1.NodeSelectorOpGt, corev1.NodeSelectorOpLt:
+		if !has || len(r.Values) != 1 {
+			return false
+		}
+		got, err1 := strconv.ParseInt(v, 10, 64)
+		want, err2 := strconv.ParseInt(r.Values[0], 10, 64)
+		if err1 != nil || err2 != nil {
+			return false
+		}
+		if r.Operator == corev1.NodeSelectorOpGt {
+			return got > want
+		}
+		return got < want
+	}
+	return false
+}
+
 func (n Node) Matches(sel map[string]string) bool {
 	for k, v := range sel {
 		if n.Labels[k] != v {
@@ -140,6 +216,7 @@ func (c *Client) Nodes(ctx context.Context) Inventory {
 		}
 		readGPU(n, &node)
 		node.Labels = n.Labels
+		node.Extended = extendedOf(n.Status.Allocatable)
 		inv.Nodes = append(inv.Nodes, node)
 	}
 	sort.Slice(inv.Nodes, func(a, b int) bool { return inv.Nodes[a].Name < inv.Nodes[b].Name })
@@ -214,6 +291,33 @@ func (inv Inventory) ByIP(ip string) (Node, bool) {
 		}
 	}
 	return Node{}, false
+}
+
+// standardResource reports a resource every node has, as opposed to an
+// extended one a device plugin advertises.
+func standardResource(name corev1.ResourceName) bool {
+	switch name {
+	case corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage, corev1.ResourcePods:
+		return true
+	}
+	return strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix) ||
+		strings.HasPrefix(string(name), corev1.ResourceAttachableVolumesPrefix)
+}
+
+// extendedOf is the extended resources of a resource list with a count above
+// zero, by name; nil if there are none.
+func extendedOf(rl corev1.ResourceList) map[string]int64 {
+	var out map[string]int64
+	for name, q := range rl {
+		if standardResource(name) || q.Value() <= 0 {
+			continue
+		}
+		if out == nil {
+			out = map[string]int64{}
+		}
+		out[string(name)] = q.Value()
+	}
+	return out
 }
 
 // gpuResources are the extended resources that mean "a whole accelerator".
